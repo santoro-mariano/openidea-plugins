@@ -1,0 +1,17 @@
+[workspace]
+git_only = true
+release = false
+git_release_draft = true
+git_tag_name = "{{ package }}-v{{ version }}"
+git_release_name = "{{ package }} v{{ version }}"
+
+[[package]]
+name = "pio-assembly"
+release = true
+changelog_include = ["pio-analysis"]
+
+[[package]]
+name = "pio-analysis"
+release = true
+git_release_enable = false
+changelog_update = false
