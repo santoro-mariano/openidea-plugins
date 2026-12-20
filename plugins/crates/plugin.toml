@@ -1,6 +1,6 @@
 id = "santoro-mariano.rust-crate-manager"
 name = "Rust Crate Manager"
-version = "0.1.1"
+version = "0.1.2"
 description = "Reads Cargo metadata, queries crates.io and applies confirmed Cargo dependency changes."
 authors = ["Mariano Santoro"]
 license = "MIT"
