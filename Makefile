@@ -14,6 +14,8 @@ pio: check-versions
 
 check: check-versions
 	python3 -m unittest discover -s tools
+	node --test tools/panel/test-*.mjs
+	rustfmt --edition 2024 --check tools/panel/bridge.rs
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
@@ -28,3 +30,25 @@ release-prepare:
 release-dry-run: check-versions
 	@test "$$(git config --get tag.gpgSign)" = true || { echo "Enable Git tag signing first"; exit 1; }
 	@token=$$(gh auth token) && GIT_TOKEN="$$token" $(RELEASE_PLZ) release --dry-run --allow-dirty --forge github
+
+.PHONY: panels electronics crates board-helper
+
+board-helper:
+	cargo build --locked --release -p openidea-board-helper
+
+electronics: board-helper
+
+panels: electronics crates
+
+electronics: package = electronics-toolkit
+crates: package = rust-crate-manager
+crates: panel_assets = web/cargo.png web/git.png NOTICE
+
+electronics crates: check-versions
+	cargo build --locked --release --target wasm32-wasip2 -p $(package)
+	mkdir -p plugins/$@/dist
+	cp target/wasm32-wasip2/release/$(subst -,_,$(package)).wasm plugins/$@/dist/plugin.wasm
+	cp tools/panel/panel.css tools/panel/bridge.js plugins/$@/web/
+	cd plugins/$@ && zip -q - plugin.toml *.svg web/*.html web/*.css web/*.js $(panel_assets) dist/plugin.wasm > ../../target/$@.oiplugin
+	zip -q -j target/$@.oiplugin LICENSE
+	unzip -t target/$@.oiplugin

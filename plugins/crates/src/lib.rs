@@ -1,0 +1,187 @@
+use openidea_plugin::{
+    Error, Invocation, Plugin, host, register_plugin,
+    views::{View, ViewEvent, Viewport, Views},
+};
+
+#[derive(Default)]
+pub struct Panel {
+    pending: Option<changes::Plan>,
+    sequence: u64,
+}
+
+impl Plugin for Panel {
+    fn run_command(
+        &mut self,
+        _: &str,
+        _: &Invocation,
+        _: Option<&str>,
+    ) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+}
+
+impl Views for Panel {
+    fn render(&mut self, _: &str, _: Option<Viewport>, _: &Invocation) -> Result<View, Error> {
+        Ok(View::message("Open the tool window."))
+    }
+
+    fn handle(&mut self, view: &str, event: ViewEvent, ctx: &Invocation) -> Result<(), Error> {
+        if view == "cargo-review" {
+            if event.closed() {
+                return host::post_view_message("crates", "review:closed");
+            }
+            if let ViewEvent::Message(message) = event {
+                if message == "review:ready" {
+                    return host::post_view_message("crates", &message);
+                }
+                if message.starts_with("review:apply:") && message.len() <= 64 {
+                    host::post_view_message("crates", &message)?;
+                    return host::post_view_message(view, "review:close");
+                }
+            }
+            return Ok(());
+        }
+        if let ViewEvent::Message(request) = event {
+            if view == "crates" && request.starts_with("review:") {
+                if request == "review:open" {
+                    return host::reveal_view("cargo-review")
+                        .or_else(|_| host::post_view_message(view, "review:error"));
+                }
+                if request.starts_with("review:data:") {
+                    return host::post_view_message("cargo-review", &request)
+                        .or_else(|_| host::post_view_message(view, "review:error"));
+                }
+                return Ok(());
+            }
+            if let Some(url) = request.strip_prefix("docs:") {
+                let authority = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .and_then(|rest| rest.split(['/', '?', '#']).next())
+                    .unwrap_or_default();
+                if url.len() > 8192
+                    || authority.is_empty()
+                    || authority.contains('@')
+                    || url.contains(['\\', ' '])
+                    || url.chars().any(char::is_control)
+                    || host::open_url(url).is_err()
+                {
+                    host::post_view_message(view, "docs-error")?;
+                }
+                return Ok(());
+            }
+            let reply = self
+                .exchange(&request, ctx)
+                .unwrap_or_else(|error| format!("!{error}"));
+            host::post_view_message(view, &reply)?;
+        }
+        Ok(())
+    }
+}
+
+register_plugin!(Panel, views);
+
+mod changes;
+mod registry;
+#[cfg(test)]
+mod tests;
+mod workspace;
+
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+use workspace::Workspace;
+type Outcome<T> = Result<T, String>;
+
+fn explain(error: Error) -> String {
+    match error {
+        Error::Denied(cap) => format!("Allow {cap} in Crate Manager permissions."),
+        Error::Failed(msg) | Error::Invalid(msg) => msg,
+        other => format!("{other:?}"),
+    }
+}
+
+fn cargo(project: &host::Project, args: &[String]) -> Outcome<openidea_plugin::ProcessOutput> {
+    let cmd = host::Command::new("cargo").args(args.iter().cloned());
+    let out = host::run_captured(&cmd, Some(project), None, None).map_err(explain)?;
+    if out.status != Some(0) {
+        return Err(if out.stderr.is_empty() {
+            "Cargo failed.".into()
+        } else {
+            out.stderr.chars().take(8000).collect()
+        });
+    }
+    Ok(out)
+}
+
+fn words(args: &[&str]) -> Vec<String> {
+    args.iter().map(|s| s.to_string()).collect()
+}
+
+fn identifier(s: &str) -> Outcome<&str> {
+    if s.len() > 64
+        || s.starts_with('-')
+        || s.is_empty()
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b))
+    {
+        return Err("Invalid crate name.".into());
+    }
+    Ok(s)
+}
+
+impl Panel {
+    fn exchange(&mut self, request: &str, ctx: &Invocation) -> Outcome<String> {
+        if request == "poll" {
+            return Ok(">".into());
+        }
+        if request.len() > 65536 {
+            return Err("Request too large.".into());
+        }
+        let msg: Value = serde_json::from_str(request).map_err(|e| e.to_string())?;
+        let project = ctx.project().ok_or("Open a trusted Cargo project first.")?;
+        let op = msg["op"].as_str().unwrap_or_default();
+        let _task = match op {
+            "workspace" => Some(host::begin_task("Read Cargo workspace", true)),
+            "preview" => Some(host::begin_task("Preview Cargo changes", true)),
+            "apply" => Some(host::begin_task("Apply Cargo changes", false)),
+            "search" => Some(host::begin_task("Search crates.io", true)),
+            "details" => Some(host::begin_task("Load crate details", true)),
+            "updates" => Some(host::begin_task("Check crate updates", true)),
+            _ => None,
+        };
+        let response = match op {
+            "workspace" => {
+                serde_json::to_value(Workspace::load(&project)?).map_err(|e| e.to_string())?
+            }
+            "preview" => {
+                self.pending = None;
+                self.sequence += 1;
+                let (plan, review) = changes::preview(&project, msg, self.sequence)?;
+                self.pending = Some(plan);
+                review
+            }
+            "apply" => self
+                .pending
+                .take()
+                .ok_or("Preview the changes again.")?
+                .apply(&project, &msg["token"])?,
+            "cancel" => {
+                self.pending = None;
+                json!({})
+            }
+            "search" => registry::search(serde_json::from_value(msg).map_err(|e| e.to_string())?)?,
+            "details" => registry::details(
+                identifier(msg["name"].as_str().unwrap_or_default())?,
+                msg["versionsOnly"] == true,
+            )?,
+            "updates" => registry::updates(&Workspace::load(&project)?)?,
+            _ => return Err("Invalid operation.".into()),
+        };
+        let reply = format!(">{response}\n{{\"done\":true}}\n");
+        if reply.len() > 8 << 20 {
+            return Err("Response too large for the panel.".into());
+        }
+        Ok(reply)
+    }
+}

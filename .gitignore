@@ -1,3 +1,6 @@
 /target/
 /plugins/*/dist/
 __pycache__/
+
+/plugins/*/web/panel.css
+/plugins/*/web/bridge.js

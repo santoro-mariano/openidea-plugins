@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Review Cargo changes</title>
+    <link rel="stylesheet" href="panel.css" />
+    <link rel="stylesheet" href="review.css" />
+  </head>
+  <body>
+    <header>
+      <h1 id="title">Preparing preview…</h1>
+      <p id="summary" role="status"></p>
+    </header>
+    <div id="review">
+      <nav id="files" aria-label="Changed files" hidden>
+        <div id="count"></div>
+        <div id="paths"></div>
+        <button id="command" aria-pressed="false">Cargo command</button>
+      </nav>
+      <section aria-labelledby="path">
+        <h2 id="path"></h2>
+        <div id="content" tabindex="0" aria-label="Change preview"></div>
+      </section>
+    </div>
+    <footer>
+      <small>Nothing has been applied.</small>
+      <button id="cancel" autofocus>Cancel</button>
+      <button class="primary" id="apply" disabled>Apply changes</button>
+    </footer>
+    <script src="review.js"></script>
+  </body>
+</html>

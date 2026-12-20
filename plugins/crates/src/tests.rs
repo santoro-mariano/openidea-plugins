@@ -1,0 +1,713 @@
+use super::*;
+#[test]
+fn app_review_routes_only_dialog_events() {
+    let host = openidea_plugin::mock::MockHost::install();
+    let mut panel = Panel::default();
+    let mut send = |view, text: &str| {
+        panel
+            .handle(view, ViewEvent::Message(text.into()), &host.invocation())
+            .unwrap();
+    };
+    send("crates", "review:open");
+    assert_eq!(host.revealed_views(), ["cargo-review"]);
+    send("cargo-review", "review:ready");
+    send("crates", "review:data:{}");
+    send("cargo-review", r#"{"op":"apply"}"#);
+    send("cargo-review", "review:apply:abc");
+    panel
+        .handle(
+            "cargo-review",
+            ViewEvent::Other {
+                kind: "closed".into(),
+                data: "null".into(),
+            },
+            &host.invocation(),
+        )
+        .unwrap();
+    assert_eq!(
+        host.view_messages(),
+        [
+            ("crates".into(), "review:ready".into()),
+            ("cargo-review".into(), "review:data:{}".into()),
+            ("crates".into(), "review:apply:abc".into()),
+            ("cargo-review".into(), "review:close".into()),
+            ("crates".into(), "review:closed".into()),
+        ]
+    );
+    assert!(panel.pending.is_none());
+}
+
+#[test]
+fn docs_use_the_ide_browser() {
+    let host = openidea_plugin::mock::MockHost::install();
+    let mut panel = Panel::default();
+    for url in [
+        "https://docs.rs/serde",
+        "file:///etc/passwd",
+        "https://a@b.com",
+        "https://bad host",
+    ] {
+        panel
+            .handle(
+                "test",
+                ViewEvent::Message(format!("docs:{url}")),
+                &host.invocation(),
+            )
+            .unwrap();
+    }
+    assert_eq!(host.opened_urls(), ["https://docs.rs/serde"]);
+    assert!(panel.pending.is_none());
+}
+
+#[test]
+fn search_uses_host_http_without_a_process() {
+    let host = openidea_plugin::mock::MockHost::install()
+        .with_capabilities(&["project.read", "net:crates.io"]);
+    host.set_project_root(Some("/project"));
+    host.on_fetch(|req| {
+        assert_eq!(
+            req.url,
+            "https://crates.io/api/v1/crates?per_page=25&q=a%26b"
+        );
+        Ok(openidea_plugin::HttpResponse {
+            status: 200,
+            body: br#"{"crates":[{"id":"sample","max_version":"1.0.0"}]}"#.to_vec(),
+            ..Default::default()
+        })
+    });
+    Panel::default()
+        .handle(
+            "crates",
+            ViewEvent::Message(r#"{"op":"search","query":"a&b"}"#.into()),
+            &host.invocation(),
+        )
+        .unwrap();
+    assert_eq!(host.view_messages().len(), 1);
+    assert!(host.process_runs().is_empty());
+    assert!(host.view_messages()[0].1.contains("sample"));
+}
+
+use openidea_plugin::{HttpResponse, ProcessOutput, mock::MockHost};
+use workspace::{LOCK, ROOT};
+
+const ROOT_TEXT: &str = "[workspace]\r\nmembers=['a','b']\r\n[workspace.dependencies]\r\nsample='1'\r\nunused={git='https://example.org'}\r\n";
+const A: &str = "[dependencies]\nsample.workspace=true\nsample_utils = '1'\n";
+const REG: &str = "registry+https://github.com/rust-lang/crates.io-index";
+
+fn metadata() -> Value {
+    let dep = json!({"name":"sample","source":REG,"req":"^1","features":["std"],"optional":false,"uses_default_features":true});
+    json!({"workspace_root":"/project","workspace_members":["a","b"],"resolve":null,
+        "packages":[{"id":"a","name":"a","version":"0.1.0","manifest_path":"/project/a/Cargo.toml","dependencies":[dep]},
+                    {"id":"b","name":"b","version":"0.1.0","manifest_path":"/project/b/Cargo.toml","dependencies":[]}]})
+}
+fn process(host: &MockHost, metadata: Value, fail: bool) {
+    host.on_process("cargo", move |args, _| {
+        let meta = args[0] == "metadata";
+        if meta && !args.iter().any(|a| a == "--no-deps") && metadata["resolve"].is_null() {
+            return Err(Error::Failed("offline".into()));
+        }
+        let failed = !meta && fail;
+        Ok(ProcessOutput {
+            status: Some(if failed { 1 } else { 0 }),
+            stdout: if meta {
+                metadata.to_string()
+            } else {
+                String::new()
+            },
+            stderr: if failed { "resolution failed" } else { "ok" }.into(),
+        })
+    });
+}
+fn fixture() -> MockHost {
+    let h = MockHost::install().with_capabilities(&[
+        "project.read",
+        "process:cargo",
+        "project.write",
+        "net:crates.io",
+    ]);
+    h.set_project_root(Some("/project"));
+    h.add_file(ROOT, ROOT_TEXT);
+    h.add_file("a/Cargo.toml", A);
+    h.add_file("b/Cargo.toml", "[dependencies]\n");
+    h.add_file(LOCK,&format!("[[package]]\nname='sample'\nversion='1.0.0-beta.1'\nsource='{REG}'\n[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['sample']\n"));
+    process(&h, metadata(), false);
+    h
+}
+fn call(h: &MockHost, p: &mut Panel, msg: Value) -> Outcome<Value> {
+    let text = p.exchange(&msg.to_string(), &h.invocation())?;
+    let (line, done) = text[1..].split_once('\n').unwrap();
+    assert_eq!(done, "{\"done\":true}\n");
+    Ok(serde_json::from_str(line).unwrap())
+}
+fn preview(h: &MockHost, p: &mut Panel, mut msg: Value) -> Outcome<Value> {
+    msg["op"] = json!("preview");
+    call(h, p, msg)
+}
+fn apply(h: &MockHost, p: &mut Panel, plan: &Value) -> Outcome<Value> {
+    call(h, p, json!({"op":"apply","token":plan["token"]}))
+}
+fn read(h: &MockHost, path: &str) -> String {
+    h.invocation().project().unwrap().read_file(path).unwrap()
+}
+fn membership(changes: Value) -> Value {
+    json!({"action":"membership","key":"sample","name":"sample","changes":changes})
+}
+fn remove() -> Value {
+    json!({"action":"remove","destination":"root","name":"sample","members":[],"kind":"normal"})
+}
+
+#[test]
+fn workspace_scope_and_offline_lock() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let info = call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    assert_eq!(info["resolved"], false);
+    assert_eq!(info["workspaceDeps"][0]["inheritors"], json!(["a"]));
+    assert_eq!(info["workspaceDeps"][1]["git"], true);
+    assert_eq!(info["workspaceDeps"][0]["version"], "1.0.0-beta.1");
+    h.add_file(
+        LOCK,
+        &format!(
+            "{}[[package]]\nname='sample'\nversion='2.0.0'\nsource='{REG}'\n",
+            read(&h, LOCK)
+        ),
+    );
+    let info = call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    assert_eq!(info["deps"][0]["version"], "");
+}
+#[test]
+fn registry_only_and_stable_after_beta() {
+    let h = fixture();
+    let mut m = metadata();
+    let mut private = m["packages"][0]["dependencies"][0].clone();
+    private["source"] = json!("git+https://example.org");
+    private["name"] = json!("private");
+    m["packages"][0]["dependencies"]
+        .as_array_mut()
+        .unwrap()
+        .push(private);
+    process(&h, m, false);
+    h.on_fetch(|req| {
+        assert_eq!(
+            req.url,
+            "https://crates.io/api/v1/crates?per_page=50&ids%5B%5D=sample"
+        );
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"crates":[{"id":"sample","max_stable_version":"1.0.0"}]}"#.to_vec(),
+            ..Default::default()
+        })
+    });
+    let result = call(&h, &mut Panel::default(), json!({"op":"updates"})).unwrap();
+    assert_eq!(result["updates"][0]["latest"], "1.0.0");
+    assert_eq!(result["updates"].as_array().unwrap().len(), 1);
+}
+#[test]
+fn version_features_and_optional_links() {
+    let h = fixture();
+    h.on_fetch(|_|Ok(HttpResponse{status:200,body:br#"{"crate":{"homepage":"https://example.org"},"versions":[{"num":"2","yanked":true},{"num":"1","yanked":false,"features":{"std":[],"default":["std"]}}]}"#.to_vec(),..Default::default()}));
+    let data = registry::details("sample", false).unwrap();
+    let d = &data["details"];
+    assert_eq!(d["versions"].as_array().unwrap().len(), 1);
+    assert_eq!(d["versions"][0]["features"], json!(["default", "std"]));
+    assert_eq!(d["versions"][0]["defaults"], json!(["std"]));
+    assert_eq!(d["docs"], "https://docs.rs/sample");
+    assert_eq!(d["homepage"], "https://example.org");
+    assert!(d["repository"].is_null());
+}
+
+#[test]
+fn membership_edits_are_staged_and_reversible() {
+    for fail in [true, false] {
+        let h = fixture();
+        process(&h, metadata(), fail);
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, membership(json!({"a":false,"b":true}))).unwrap();
+        assert_eq!(
+            plan["files"],
+            json!({"a/Cargo.toml":"a","b/Cargo.toml":"b"})
+        );
+        assert_eq!(read(&h, "a/Cargo.toml"), A);
+        let result = apply(&h, &mut p, &plan).unwrap();
+        assert_eq!(result["error"].is_string(), fail);
+        assert_eq!(read(&h, "a/Cargo.toml").contains("workspace"), fail);
+        assert!(read(&h, "a/Cargo.toml").contains("sample_utils"));
+        assert_ne!(read(&h, "b/Cargo.toml").contains("workspace"), fail);
+        assert_eq!(read(&h, ROOT), ROOT_TEXT);
+        assert!(apply(&h, &mut p, &plan).is_err());
+    }
+}
+#[test]
+fn block_special_direct_and_stale_toggles() {
+    let h = fixture();
+    let mut p = Panel::default();
+    for changes in [
+        json!({}),
+        json!({"a":true}),
+        json!({"b":false}),
+        json!({"x":true}),
+        json!({"a":1}),
+    ] {
+        assert!(preview(&h, &mut p, membership(changes)).is_err());
+    }
+    let mut m = metadata();
+    m["packages"][0]["dependencies"][0]["optional"] = json!(true);
+    m["packages"][1]["dependencies"] = m["packages"][0]["dependencies"].clone();
+    process(&h, m, false);
+    for member in ["a", "b"] {
+        assert!(preview(&h, &mut p, membership(json!({member:false}))).is_err());
+    }
+}
+
+#[test]
+fn removal_preserves_direct_dependencies_and_targets() {
+    let h = fixture();
+    h.add_file("a/Cargo.toml","[dependencies]\nsample='2'\n[target.'cfg(unix)'.build-dependencies.sample]\nworkspace=true\n[dev-dependencies]\nsample={ workspace=true, features=[\n 'std',\n] }");
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    assert_eq!(plan["confirmation"], "Remove from workspace");
+    assert_eq!(plan["inheritors"], json!(["a"]));
+    assert!(
+        plan["preview"]
+            .as_str()
+            .unwrap()
+            .starts_with("--- Cargo.toml\n+++ Cargo.toml\n@@")
+    );
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+    assert!(apply(&h, &mut p, &plan).unwrap()["error"].is_null());
+    assert_eq!(read(&h, ROOT), ROOT_TEXT.replace("sample='1'\r\n", ""));
+    let a = read(&h, "a/Cargo.toml");
+    assert!(a.contains("sample='2'") && !a.contains("workspace=true"));
+}
+#[test]
+fn stale_wrong_and_canceled_previews_never_write() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let first = preview(&h, &mut p, remove()).unwrap();
+    call(&h, &mut p, json!({"op":"cancel"})).unwrap();
+    assert!(apply(&h, &mut p, &first).is_err());
+    let _second = preview(&h, &mut p, remove()).unwrap();
+    assert!(apply(&h, &mut p, &first).is_err());
+    for path in [LOCK, "b/Cargo.toml"] {
+        let plan = preview(&h, &mut p, remove()).unwrap();
+        h.add_file(path, "# changed\n");
+        assert!(apply(&h, &mut p, &plan).unwrap_err().contains("changed"));
+    }
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+}
+#[test]
+fn batch_and_single_update_dry_runs() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let spec = "sample@1.0.0-beta.1";
+    for (scope, specs) in [
+        ("b", json!([spec])),
+        ("", json!([])),
+        ("", json!(["--help"])),
+        ("", json!(["unused@1.0.0"])),
+    ] {
+        assert!(
+            preview(
+                &h,
+                &mut p,
+                json!({"action":"updateAll","scope":scope,"specs":specs})
+            )
+            .is_err()
+        );
+    }
+    let plan = preview(
+        &h,
+        &mut p,
+        json!({"action":"updateAll","scope":":workspace","specs":[spec,spec]}),
+    )
+    .unwrap();
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        ["update", "-p", spec, "--dry-run"]
+    );
+    apply(&h, &mut p, &plan).unwrap();
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        ["update", "-p", spec]
+    );
+    preview(&h,&mut p,json!({"action":"update","name":"sample","kind":"normal","destination":"root","version":"1.0.1"})).unwrap();
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        ["update", "-p", spec, "--precise", "1.0.1", "--dry-run"]
+    );
+}
+#[test]
+fn individual_actions_validate_and_preview() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let mut msg = json!({"action":"add","members":["a"],"name":"sample","kind":"normal","features":["std"],"defaults":false});
+    preview(&h, &mut p, msg.clone()).unwrap();
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        [
+            "add",
+            "sample",
+            "--no-default-features",
+            "--features",
+            "std",
+            "-p",
+            "a",
+            "--dry-run"
+        ]
+    );
+    msg["action"] = json!("remove");
+    let plan = preview(&h, &mut p, msg.clone()).unwrap();
+    assert_eq!(plan["confirmation"], "Remove dependency");
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        ["remove", "sample", "-p", "a", "--dry-run"]
+    );
+    msg["action"] = json!("add");
+    for bad in ["--help", "../escape", "bad;cmd"] {
+        msg["name"] = json!(bad);
+        assert!(preview(&h, &mut p, msg.clone()).is_err());
+    }
+    assert!(call(&h, &mut p, json!({"op":"shell"})).is_err());
+}
+#[test]
+fn shared_direct_and_root_install() {
+    for dest in ["workspace", "member", "root"] {
+        let h = fixture();
+        let mut p = Panel::default();
+        let name = if dest == "root" { "new_dep" } else { "sample" };
+        let members = if dest == "root" {
+            json!([])
+        } else {
+            json!(["b"])
+        };
+        let plan=preview(&h,&mut p,json!({"action":"add","name":name,"destination":dest,"members":members,"version":"1.2.3","kind":"normal","features":["std"]})).unwrap();
+        let result = apply(&h, &mut p, &plan).unwrap();
+        assert!(result["error"].is_null());
+        if dest == "root" {
+            assert!(read(&h, ROOT).contains("=1.2.3"));
+            assert_eq!(read(&h, "b/Cargo.toml"), "[dependencies]\n");
+        } else {
+            let text = read(&h, "b/Cargo.toml");
+            assert!(text.contains("std"));
+            assert_eq!(text.contains("workspace"), dest == "workspace");
+            assert_eq!(text.contains("=1.2.3"), dest == "member");
+            assert_eq!(read(&h, ROOT), ROOT_TEXT);
+        }
+    }
+}
+#[test]
+fn windows_paths_are_project_relative() {
+    assert_eq!(
+        workspace::relative("C:/my project", r"\\?\C:\my project\á\Cargo.toml").unwrap(),
+        "á/Cargo.toml"
+    );
+    for path in [
+        "/project2/Cargo.toml",
+        "/project/../Cargo.toml",
+        "/project/other",
+    ] {
+        assert!(workspace::relative("/project", path).is_err());
+    }
+}
+
+#[test]
+fn real_cargo_metadata_preview_and_removal() {
+    use std::{fs, path::Path, process::Command};
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+    fs::create_dir_all(&target).unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("café project ")
+        .tempdir_in(target)
+        .unwrap();
+    let dir = tmp.path().canonicalize().unwrap();
+    let h =
+        MockHost::install().with_capabilities(&["project.read", "process:cargo", "project.write"]);
+    h.set_project_root(Some(dir.to_str().unwrap()));
+    for name in ["a", "sample"] {
+        fs::create_dir_all(dir.join(name).join("src")).unwrap();
+        fs::write(dir.join(name).join("src/lib.rs"), "").unwrap();
+        let mut manifest =
+            format!("[package]\r\nname='{name}'\r\nversion='0.1.0'\r\nedition='2024'\r\n");
+        if name == "a" {
+            manifest.push_str("[dependencies]\r\nsample.workspace=true\r\n");
+        }
+        let path = format!("{name}/Cargo.toml");
+        fs::write(dir.join(&path), &manifest).unwrap();
+        h.add_file(&path, &manifest);
+    }
+    let root = "[workspace]\nmembers=['a','sample']\nresolver='3'\n[workspace.dependencies]\nsample={path='sample'}\n";
+    fs::write(dir.join(ROOT), root).unwrap();
+    h.add_file(ROOT, root);
+    let run = move |args: &[String], _: Option<&str>| {
+        let out = Command::new(env!("CARGO"))
+            .args(args)
+            .current_dir(&dir)
+            .env("CARGO_NET_OFFLINE", "true")
+            .output()
+            .unwrap();
+        Ok(ProcessOutput {
+            status: out.status.code(),
+            stdout: String::from_utf8(out.stdout).unwrap(),
+            stderr: String::from_utf8(out.stderr).unwrap(),
+        })
+    };
+    assert_eq!(
+        run(&words(&["generate-lockfile"]), None).unwrap().status,
+        Some(0)
+    );
+    h.add_file(LOCK, &fs::read_to_string(tmp.path().join(LOCK)).unwrap());
+    h.on_process("cargo", run);
+    let mut p = Panel::default();
+    let data = call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    assert_eq!(data["resolved"], true);
+    assert_eq!(data["deps"][0]["shared"], true);
+    assert_eq!(data["workspaceDeps"][0]["protected"]["sample"], "Self");
+    let plan = preview(
+        &h,
+        &mut p,
+        json!({"action":"remove","members":["a"],"kind":"normal","name":"sample"}),
+    )
+    .unwrap();
+    let path = tmp.path().join("a/Cargo.toml");
+    assert!(
+        fs::read_to_string(&path)
+            .unwrap()
+            .contains("sample.workspace")
+    );
+    let result = apply(&h, &mut p, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert!(
+        !fs::read_to_string(&path)
+            .unwrap()
+            .contains("sample.workspace")
+    );
+}
+
+#[test]
+fn write_denied_and_cargo_denied() {
+    let h = fixture().with_capabilities(&["project.read", "process:cargo"]);
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    let err = apply(&h, &mut p, &plan).unwrap();
+    assert!(err["error"].as_str().unwrap().contains("project.write"));
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+    let h = h.with_capabilities(&["project.read"]);
+    assert!(
+        call(&h, &mut p, json!({"op":"workspace"}))
+            .unwrap_err()
+            .contains("process:cargo")
+    );
+    assert!(
+        call(&h, &mut p, json!({"op":"search","query":"a"}))
+            .unwrap_err()
+            .contains("net:crates.io")
+    );
+}
+#[test]
+fn preview_rejects_unsaved_manifest() {
+    let h = fixture();
+    h.add_file_bytes(ROOT, b"# different on disk\n");
+    assert!(preview(&h, &mut Panel::default(), remove()).is_err());
+}
+
+#[test]
+fn blocking_operations_use_background_budget() {
+    let h = fixture();
+    let mut p = Panel::default();
+    call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    assert!(call(&h, &mut p, json!({"op":"search","query":"sample"})).is_err());
+    assert_eq!(h.tasks().len(), 2);
+    assert!(h.tasks().iter().all(|t| t.ended));
+}
+#[test]
+fn malformed_lockfile_returns_error() {
+    let h = fixture();
+    h.add_file(LOCK, &format!("[[package]]\nsource='{REG}'"));
+    assert!(call(&h, &mut Panel::default(), json!({"op":"workspace"})).is_err());
+}
+#[test]
+fn root_package_alias_removal_preserves_direct_and_unrelated_keys() {
+    let h = fixture();
+    h.add_file(ROOT,"[package]\nname='a'\n[workspace.dependencies]\nrenamed={package='sample',version='1'}\n[dependencies]\nrenamed.workspace=true\nsample='2'\nother='3'");
+    let mut meta = metadata();
+    meta["packages"][0]["manifest_path"] = json!("/project/Cargo.toml");
+    meta["packages"][0]["dependencies"][0]["rename"] = json!("renamed");
+    process(&h, meta, false);
+    let mut msg = remove();
+    msg["key"] = json!("renamed");
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, msg).unwrap();
+    assert!(apply(&h, &mut p, &plan).unwrap()["error"].is_null());
+    let text = read(&h, ROOT);
+    assert!(!text.contains("renamed"));
+    assert!(text.contains("sample='2'") && text.contains("other='3'"));
+    assert!(workspace::parse(&text).unwrap().contains_key("workspace"));
+}
+#[test]
+fn direct_upgrade_keeps_pin_policy() {
+    for (req, expected) in [("^1", "sample@2.0.0"), ("=1.0.0", "sample@=2.0.0")] {
+        let h = fixture();
+        h.add_file("a/Cargo.toml", &format!("[dependencies]\nsample='{req}'"));
+        let mut m = metadata();
+        m["packages"][0]["dependencies"][0]["req"] = json!(req);
+        process(&h, m, false);
+        preview(&h,&mut Panel::default(),json!({"action":"upgrade","name":"sample","version":"2.0.0","kind":"normal","members":["a"]})).unwrap();
+        assert_eq!(
+            h.process_runs().last().unwrap().args,
+            [
+                "add",
+                expected,
+                "--default-features",
+                "-p",
+                "a",
+                "--dry-run"
+            ]
+        );
+    }
+}
+#[test]
+fn shared_install_failure_restores_root_and_member() {
+    let h = fixture();
+    process(&h, metadata(), true);
+    let mut p = Panel::default();
+    let plan=preview(&h,&mut p,json!({"action":"add","name":"another","version":"2.0.0","destination":"workspace","kind":"dev","members":["a"],"defaults":false,"features":["serde"]})).unwrap();
+    assert_eq!(plan["files"], json!({"Cargo.toml":"","a/Cargo.toml":"a"}));
+    assert_eq!(
+        apply(&h, &mut p, &plan).unwrap()["error"],
+        "resolution failed"
+    );
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+    assert_eq!(read(&h, "a/Cargo.toml"), A);
+}
+
+#[test]
+fn cached_details_refresh_only_versions() {
+    let h = fixture();
+    h.on_fetch(|req| {
+        assert_eq!(req.url, "https://crates.io/api/v1/crates/sample/versions");
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"versions":[{"num":"2","yanked":true},{"num":"1","yanked":false,"features":{"std":[]},"created_at":"2026-12-07T06:04:29Z"}]}"#.to_vec(),
+            ..Default::default()
+        })
+    });
+    let result = call(
+        &h,
+        &mut Panel::default(),
+        json!({"op":"details","name":"sample","versionsOnly":true}),
+    )
+    .unwrap();
+    assert_eq!(
+        result["details"],
+        json!({"name":"sample","versions":[{"version":"1","license":null,"features":["std"],"defaults":[],"publishedAt":"2026-12-07T06:04:29Z","downloads":null}]})
+    );
+}
+
+#[test]
+fn registry_filters_encode_one_parameter() {
+    for (message, encoded) in [
+        (json!({"op":"search","query":"moon"}), "q=moon"),
+        (
+            json!({"op":"search","query":"","keywords":["c++"]}),
+            "keyword=c%2B%2B",
+        ),
+        (
+            json!({"op":"search","query":"","categories":["development-tools::cargo-plugins"]}),
+            "category=development-tools%3A%3Acargo-plugins",
+        ),
+    ] {
+        let h = fixture();
+        h.on_fetch(move |req| {
+            assert_eq!(
+                req.url,
+                format!("https://crates.io/api/v1/crates?per_page=25&{encoded}")
+            );
+            Ok(HttpResponse {
+                status: 200,
+                body: br#"{"crates":[]}"#.to_vec(),
+                ..Default::default()
+            })
+        });
+        call(&h, &mut Panel::default(), message).unwrap();
+    }
+}
+
+#[test]
+fn details_expose_category_slugs() {
+    let h = fixture();
+    h.on_fetch(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            body: br#"{"crate":{"categories":["embedded"]},"versions":[]}"#.to_vec(),
+            ..Default::default()
+        })
+    });
+    assert_eq!(
+        registry::details("sample", false).unwrap()["details"]["categories"],
+        json!(["embedded"])
+    );
+}
+
+#[test]
+fn combined_registry_search_intersects_each_category_with_previous_matches() {
+    let h = fixture();
+    h.on_fetch(|req| {
+        let ids = match req
+            .url
+            .strip_prefix("https://crates.io/api/v1/crates?per_page=25&")
+            .unwrap()
+        {
+            "q=embassy+time&all_keywords=async+c%2B%2B&category=embedded" => vec!["a", "b", "c"],
+            "category=no-std&ids%5B%5D=a&ids%5B%5D=b&ids%5B%5D=c" => vec!["c", "b"],
+            "category=hardware-support&ids%5B%5D=b&ids%5B%5D=c" => vec!["c"],
+            other => panic!("unexpected search: {other}"),
+        };
+        let crates = ids
+            .iter()
+            .map(|id| json!({"id":id,"max_version":"1"}))
+            .collect::<Vec<_>>();
+        Ok(HttpResponse {
+            status: 200,
+            body: json!({"crates":crates}).to_string().into_bytes(),
+            ..Default::default()
+        })
+    });
+    let response = call(&h,&mut Panel::default(),json!({"op":"search","query":"embassy time","keywords":["async","c++"],"categories":["embedded","no-std","hardware-support"]})).unwrap();
+    assert_eq!(
+        response["results"],
+        json!([{"name":"c","description":null,"version":"1"}])
+    );
+}
+
+#[test]
+fn search_cursor_keeps_filters_and_ignores_other_next_page_parameters() {
+    let h = fixture();
+    h.on_fetch(|req| {
+        let body = match req.url.as_str() {
+            "https://crates.io/api/v1/crates?per_page=25&q=moon&keyword=cli&category=embedded" =>
+                json!({"crates":[{"id":"moon"}],"meta":{"next_page":"?q=other&seek=abc%2B123%3D&per_page=100"}}),
+            "https://crates.io/api/v1/crates?per_page=25&q=moon&keyword=cli&category=embedded&seek=abc%2B123%3D" =>
+                json!({"crates":[{"id":"moon2"}],"meta":{"next_page":null}}),
+            other => panic!("unexpected URL {other}"),
+        };
+        Ok(HttpResponse {status:200,body:body.to_string().into_bytes(),..Default::default()})
+    });
+    let mut panel = Panel::default();
+    let mut msg =
+        json!({"op":"search","query":"moon","keywords":["cli"],"categories":["embedded"]});
+    let first = call(&h, &mut panel, msg.clone()).unwrap();
+    assert_eq!(first["nextCursor"], "abc+123=");
+    msg["cursor"] = first["nextCursor"].clone();
+    let last = call(&h, &mut panel, msg).unwrap();
+    assert_eq!(last["results"][0]["name"], "moon2");
+    assert!(last["nextCursor"].is_null());
+}
+
+#[test]
+fn details_separate_total_and_version_downloads() {
+    let h = fixture();
+    h.on_fetch(|_|Ok(HttpResponse{status:200,body:br#"{"crate":{"downloads":200},"versions":[{"num":"1","yanked":false,"features":{},"downloads":0}]}"#.to_vec(),..Default::default()}));
+    let d = &registry::details("sample", false).unwrap()["details"];
+    assert_eq!(d["downloads"], 200);
+    assert_eq!(d["versions"][0]["downloads"], 0);
+}

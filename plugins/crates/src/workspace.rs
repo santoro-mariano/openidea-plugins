@@ -1,0 +1,415 @@
+use super::*;
+use serde::{Deserialize, Serialize};
+use toml_edit::{DocumentMut, Item};
+
+const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub const ROOT: &str = "Cargo.toml";
+pub const LOCK: &str = "Cargo.lock";
+
+#[derive(Deserialize)]
+struct Metadata {
+    workspace_root: String,
+    workspace_members: Vec<String>,
+    packages: Vec<Package>,
+    resolve: Option<Graph>,
+}
+#[derive(Deserialize)]
+struct Graph {
+    nodes: Vec<Node>,
+}
+#[derive(Deserialize)]
+struct Node {
+    id: String,
+    deps: Vec<Edge>,
+}
+#[derive(Deserialize)]
+struct Edge {
+    pkg: String,
+    dep_kinds: Vec<Kind>,
+}
+#[derive(Deserialize)]
+struct Kind {
+    kind: Option<String>,
+    target: Option<String>,
+}
+#[derive(Deserialize)]
+struct Package {
+    id: String,
+    name: String,
+    version: String,
+    manifest_path: String,
+    source: Option<String>,
+    dependencies: Vec<Spec>,
+}
+#[derive(Deserialize)]
+struct Spec {
+    name: String,
+    rename: Option<String>,
+    req: String,
+    source: Option<String>,
+    kind: Option<String>,
+    target: Option<String>,
+    features: Vec<String>,
+    uses_default_features: bool,
+    optional: bool,
+}
+#[derive(Serialize)]
+pub struct Dependency {
+    pub name: String,
+    pub key: String,
+    pub member: String,
+    pub kind: String,
+    pub version: String,
+    pub req: String,
+    pub shared: bool,
+    pub registry: bool,
+    pub target: Option<String>,
+    git: bool,
+    optional: bool,
+    features: Vec<String>,
+    defaults: bool,
+}
+#[derive(Serialize)]
+pub struct Declaration {
+    pub key: String,
+    pub name: String,
+    pub version: String,
+    pub registry: bool,
+    pub defaults: bool,
+    pub inheritors: BTreeSet<String>,
+    pub protected: BTreeMap<String, &'static str>,
+    git: bool,
+    shared: bool,
+    features: Vec<String>,
+    pub req: String,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Workspace {
+    pub members: BTreeMap<String, String>,
+    pub deps: Vec<Dependency>,
+    pub workspace_deps: Vec<Declaration>,
+    pub has_workspace: bool,
+    workspace_versions: BTreeMap<String, Option<String>>,
+    transitive: Vec<Value>,
+    resolved: bool,
+    #[serde(skip)]
+    pub files: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub root: String,
+}
+
+pub fn section(kind: &str) -> Outcome<&'static str> {
+    match kind {
+        "normal" => Ok("dependencies"),
+        "dev" => Ok("dev-dependencies"),
+        "build" => Ok("build-dependencies"),
+        _ => Err("Invalid dependency kind".into()),
+    }
+}
+pub fn parse(text: &str) -> Outcome<DocumentMut> {
+    text.parse::<DocumentMut>().map_err(|e| e.to_string())
+}
+fn normalize(s: &str) -> String {
+    let p = s.replace('\\', "/");
+    let p = p.strip_prefix("//?/").unwrap_or(&p).trim_end_matches('/');
+    if let Some(rest) = p.strip_prefix("UNC/") {
+        return format!("//{rest}");
+    }
+    let mut path = p.to_owned();
+    if path.as_bytes().get(1) == Some(&b':') {
+        path[..1].make_ascii_uppercase();
+    }
+    path
+}
+pub fn relative(root: &str, manifest: &str) -> Outcome<String> {
+    let path = normalize(manifest);
+    let rel = path
+        .strip_prefix(root)
+        .and_then(|s| s.strip_prefix('/'))
+        .ok_or("Member outside project")?;
+    if rel.split('/').next_back() != Some(ROOT)
+        || rel.split('/').any(|s| {
+            matches!(s, "" | "." | "..") || s.contains(':') || s.chars().any(char::is_control)
+        })
+    {
+        return Err("Invalid workspace manifest path".into());
+    }
+    Ok(rel.into())
+}
+fn git(source: &Option<String>) -> bool {
+    source.as_deref().is_some_and(|s| s.starts_with("git+"))
+}
+fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTreeSet<String>>> {
+    let mut locked = BTreeMap::new();
+    let doc = parse(text)?;
+    let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) else {
+        return Ok(locked);
+    };
+    let mut versions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for p in packages {
+        if p.get("source").and_then(Item::as_str) == Some(REGISTRY) {
+            versions
+                .entry(
+                    p.get("name")
+                        .and_then(Item::as_str)
+                        .ok_or("Bad lockfile name")?,
+                )
+                .or_default()
+                .insert(
+                    p.get("version")
+                        .and_then(Item::as_str)
+                        .ok_or("Bad lockfile version")?,
+                );
+        }
+    }
+    for p in packages {
+        if p.contains_key("source") {
+            continue;
+        }
+        let Some(deps) = p.get("dependencies").and_then(Item::as_array) else {
+            continue;
+        };
+        for dep in deps.iter().filter_map(|v| v.as_str()) {
+            let mut fields = dep.split_whitespace();
+            let Some(name) = fields.next() else { continue };
+            let Some(candidates) = versions.get(name) else {
+                continue;
+            };
+            let version = match fields.next() {
+                Some(v) if candidates.contains(v) => v,
+                None if candidates.len() == 1 => candidates.first().unwrap(),
+                _ => continue,
+            };
+            if fields
+                .next()
+                .is_some_and(|src| src.trim_matches(['(', ')']) != REGISTRY)
+            {
+                continue;
+            }
+            let key = (
+                p.get("name")
+                    .and_then(Item::as_str)
+                    .ok_or("Bad package")?
+                    .into(),
+                p.get("version")
+                    .and_then(Item::as_str)
+                    .ok_or("Bad version")?
+                    .into(),
+                name.into(),
+            );
+            locked.entry(key).or_default().insert(version.into());
+        }
+    }
+    Ok(locked)
+}
+
+impl Workspace {
+    pub fn candidates(&self) -> impl Iterator<Item = &Dependency> {
+        self.deps
+            .iter()
+            .filter(|d| d.registry && !d.version.is_empty() && !d.version.contains(','))
+    }
+    pub fn load(project: &host::Project) -> Outcome<Self> {
+        let mut args = words(&["metadata", "--format-version", "1", "--frozen"]);
+        let out = cargo(project, &args).or_else(|_| {
+            args.push("--no-deps".into());
+            cargo(project, &args)
+        })?;
+        let meta: Metadata = serde_json::from_str(&out.stdout)
+            .map_err(|e| format!("Invalid Cargo metadata. {e}"))?;
+        let project_root = project.root().map_err(explain)?;
+        let root = normalize(&project_root);
+        if root != normalize(&meta.workspace_root) {
+            return Err(format!(
+                "Open the Cargo workspace root at {}",
+                meta.workspace_root
+            ));
+        }
+        let packages: BTreeMap<_, _> = meta.packages.iter().map(|p| (&p.id, p)).collect();
+        let package = |id: &String| packages.get(id).copied().ok_or("Missing Cargo package");
+        let nodes: BTreeMap<_, _> = meta
+            .resolve
+            .iter()
+            .flat_map(|g| &g.nodes)
+            .map(|n| (&n.id, &n.deps))
+            .collect();
+        let mut files = BTreeMap::from([(ROOT.into(), project.read_file(ROOT).map_err(explain)?)]);
+        if project.exists(LOCK).map_err(explain)? {
+            files.insert(LOCK.into(), project.read_file(LOCK).map_err(explain)?);
+        }
+        let locked = if nodes.is_empty()
+            && let Some(lock) = files.get(LOCK)
+        {
+            locked_versions(lock)?
+        } else {
+            BTreeMap::new()
+        };
+        let mut members = BTreeMap::new();
+        let mut deps = vec![];
+        let mut owners: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+        for id in &meta.workspace_members {
+            let p = package(id)?;
+            let path = relative(&root, &p.manifest_path)?;
+            members.insert(p.name.clone(), path.clone());
+            if !files.contains_key(&path) {
+                files.insert(path.clone(), project.read_file(&path).map_err(explain)?);
+            }
+            let doc = parse(&files[&path])?;
+            for d in &p.dependencies {
+                let key = d.rename.as_ref().unwrap_or(&d.name);
+                let kind = d.kind.as_deref().unwrap_or("normal");
+                let section = section(kind)?;
+                let table = match &d.target {
+                    Some(t) => doc.get("target").and_then(|v| v.get(t)),
+                    None => Some(doc.as_item()),
+                };
+                let spec = table
+                    .and_then(|t| t.get(section).or_else(|| t.get(section.replace('-', "_"))))
+                    .and_then(|v| v.get(key));
+                let registry = d.source.as_deref() == Some(REGISTRY);
+                let mut versions = BTreeSet::new();
+                for edge in nodes.get(id).into_iter().flat_map(|v| v.iter()) {
+                    let dep = package(&edge.pkg)?;
+                    if dep.name == d.name
+                        && edge
+                            .dep_kinds
+                            .iter()
+                            .any(|k| k.kind == d.kind && k.target == d.target)
+                    {
+                        versions.insert(dep.version.clone());
+                    }
+                }
+                if registry
+                    && let Some(found) =
+                        locked.get(&(p.name.clone(), p.version.clone(), d.name.clone()))
+                {
+                    versions.extend(found.iter().cloned());
+                }
+                deps.push(Dependency {
+                    name: d.name.clone(),
+                    key: key.clone(),
+                    kind: kind.into(),
+                    member: p.name.clone(),
+                    req: d.req.clone(),
+                    version: versions.into_iter().collect::<Vec<_>>().join(", "),
+                    shared: spec.is_some_and(inherits),
+                    registry,
+                    git: git(&d.source),
+                    features: d.features.clone(),
+                    defaults: d.uses_default_features,
+                    target: d.target.clone(),
+                    optional: d.optional,
+                });
+            }
+            let mut stack = vec![id];
+            while let Some(node) = stack.pop() {
+                if owners.entry(node).or_default().insert(&p.name)
+                    && let Some(edges) = nodes.get(node)
+                {
+                    stack.extend(edges.iter().map(|e| &e.pkg));
+                }
+            }
+        }
+        let mut transitive = vec![];
+        for (id, edges) in &nodes {
+            if meta.workspace_members.contains(id) {
+                continue;
+            }
+            let parent = &package(id)?.name;
+            for edge in *edges {
+                let p = package(&edge.pkg)?;
+                transitive.push(json!({"name":p.name,"version":p.version,"parent":parent,
+                    "registry":p.source.as_deref()==Some(REGISTRY),"git":git(&p.source),"members":owners.get(id).cloned().unwrap_or_default()}));
+            }
+        }
+        let manifest = parse(&files[ROOT])?;
+        let mut info = Self {
+            members,
+            deps,
+            transitive,
+            files,
+            root: project_root,
+            resolved: !nodes.is_empty(),
+            has_workspace: manifest.contains_key("workspace"),
+            workspace_deps: vec![],
+            workspace_versions: BTreeMap::new(),
+        };
+        if let Some(table) = manifest
+            .get("workspace")
+            .and_then(|w| w.get("dependencies"))
+            .and_then(Item::as_table_like)
+        {
+            for (key, spec) in table.iter() {
+                info.declare(key, spec);
+            }
+        }
+        Ok(info)
+    }
+
+    fn declare(&mut self, key: &str, spec: &Item) {
+        let name = spec.get("package").and_then(Item::as_str).unwrap_or(key);
+        let mut protected = BTreeMap::new();
+        let mut inheritors = BTreeSet::new();
+        let mut versions = BTreeSet::new();
+        if self.members.contains_key(name) {
+            protected.insert(name.into(), "Self");
+        }
+        for d in &self.deps {
+            if d.shared && d.key == key {
+                inheritors.insert(d.member.clone());
+                if !d.version.is_empty() {
+                    versions.insert(d.version.as_str());
+                }
+                if d.optional || d.kind != "normal" || d.target.is_some() {
+                    protected.insert(d.member.clone(), "Edit in manifest");
+                }
+            } else if d.key == key || d.name == name {
+                protected.insert(d.member.clone(), if d.shared { "Alias" } else { "Direct" });
+            }
+        }
+        let req = spec
+            .as_str()
+            .or_else(|| spec.get("version").and_then(Item::as_str));
+        self.workspace_versions
+            .insert(key.into(), req.map(str::to_owned));
+        let git = spec.get("git").is_some();
+        let local = spec.get("path").is_some();
+        self.workspace_deps.push(Declaration {
+            key: key.into(),
+            name: name.into(),
+            inheritors,
+            protected,
+            shared: true,
+            git,
+            registry: !git
+                && !local
+                && spec.get("registry").is_none()
+                && spec.get("registry-index").is_none(),
+            req: req
+                .unwrap_or(if local {
+                    "Local"
+                } else if git {
+                    "Git"
+                } else {
+                    "*"
+                })
+                .into(),
+            version: versions.into_iter().collect::<Vec<_>>().join(", "),
+            defaults: spec
+                .get("default-features")
+                .and_then(Item::as_bool)
+                .unwrap_or(true),
+            features: spec
+                .get("features")
+                .and_then(Item::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(str::to_owned))
+                .collect(),
+        });
+    }
+}
+pub fn inherits(spec: &Item) -> bool {
+    spec.get("workspace").and_then(Item::as_bool) == Some(true)
+}

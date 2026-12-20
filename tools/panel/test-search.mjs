@@ -1,0 +1,917 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { runInNewContext } from "node:vm";
+import { test } from "node:test";
+
+function panel() {
+  const elements = new Map(),
+    timers = new Map(),
+    sent = [];
+  elements.set("query", new EventTarget());
+  const $ = (id) => {
+    if (!elements.has(id))
+      elements.set(id, {
+        value: "",
+        children: [],
+        querySelectorAll: () => [],
+      });
+    return elements.get(id);
+  };
+  const ctx = {
+    $,
+    window: {},
+    WORKSPACE: ":workspace",
+    setTimeout(fn, delay) {
+      timers.set(fn, delay);
+      return fn;
+    },
+    clearTimeout(fn) {
+      timers.delete(fn);
+    },
+    request(op, fields) {
+      sent.push([op, fields.query]);
+      ctx.report({ busy: op });
+    },
+  };
+  const src = readFileSync(
+    new URL("../../plugins/crates/web/app.js", import.meta.url),
+    "utf8",
+  );
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  runInNewContext(src + "\nlist = () => {};", ctx);
+  const type = (value, isComposing = false) => {
+    $("query").value = value;
+    $("query").oninput({ isComposing });
+  };
+  const flush = () => {
+    for (const [fn, delay] of timers) {
+      assert.equal(delay, 350);
+      timers.delete(fn);
+      fn();
+    }
+  };
+  return {
+    $,
+    type,
+    flush,
+    sent,
+    report: ctx.report,
+    results: () => runInNewContext("results.length", ctx),
+  };
+}
+
+test("typing coalesces searches and clearing restores popular crates", () => {
+  const { type, flush, sent, report } = panel();
+  type("se");
+  type("ser");
+  type(" serde ");
+  assert.deepEqual(sent, []);
+  flush();
+  assert.deepEqual(sent, [["search", "serde"]]);
+  report({ done: true });
+  type("");
+  flush();
+  assert.deepEqual(sent.at(-1), ["search", ""]);
+});
+
+test("crate search has an inline magnifier and no submit button", () => {
+  const html = readFileSync(
+    new URL("../../plugins/crates/web/index.html", import.meta.url),
+    "utf8",
+  );
+  const field = html.split('id="search"')[1].split("</div>")[0];
+  assert.doesNotMatch(field, /<button/);
+  assert.match(field, /<svg[^>]+aria-hidden="true"[\s\S]*id="query"/);
+});
+
+test("Enter submits immediately and cancels pending timers", () => {
+  const { $, type, flush, sent, report } = panel();
+  type("log");
+  $("query").onkeydown({ key: "Enter" });
+  assert.deepEqual(sent, [["search", "log"]]);
+  report({ done: true });
+  flush();
+  assert.deepEqual(sent, [["search", "log"]]);
+});
+
+test("stale responses and queued partial searches are discarded", () => {
+  const { type, flush, sent, report, results } = panel();
+  type("a");
+  flush();
+  type("ab");
+  flush();
+  type("abc");
+  report({ results: [{ name: "a" }] });
+  report({ done: true });
+  assert.equal(results(), 0);
+  assert.deepEqual(sent, [["search", "a"]]);
+  flush();
+  assert.deepEqual(sent.at(-1), ["search", "abc"]);
+  report({ results: [{ name: "abc" }] });
+  assert.equal(results(), 1);
+});
+
+function renderPanel() {
+  const sent = [];
+  const element = (tag) => ({
+    tag,
+    dataset: {},
+    setAttribute(key, value) {
+      this[key] = value;
+    },
+    removeAttribute(key) {
+      delete this[key];
+    },
+    click() {
+      this.onclick();
+    },
+    scrollIntoView() {},
+    querySelectorAll: () => [],
+    children: [],
+    replaceChildren(...nodes) {
+      this.children = nodes;
+    },
+    append(...nodes) {
+      this.children.push(...nodes);
+    },
+  });
+  const elements = new Map();
+  elements.set("query", new EventTarget());
+  const $ = (id) => {
+    if (!elements.has(id)) elements.set(id, element(id));
+    return elements.get(id);
+  };
+  const ctx = {
+    $,
+    window: {},
+    document: {
+      createElement: element,
+      querySelector: () => ({ cloneNode: () => element("svg") }),
+    },
+    WORKSPACE: ":workspace",
+    sourceBadge: () => "",
+    URL,
+    openidea: { postMessage: (msg) => sent.push(msg) },
+  };
+  const src = readFileSync(
+    new URL("../../plugins/crates/web/app.js", import.meta.url),
+    "utf8",
+  );
+  runInNewContext(src, ctx);
+  return { ctx, $, sent };
+}
+
+test("row shortcuts preview the clicked dependency without selecting it", () => {
+  for (const scope of [":workspace", "app", ""]) {
+    const { ctx, $, sent } = renderPanel();
+    $("scope").value = scope;
+    ctx.request = (op, fields) => sent.push({ op, ...fields });
+    ctx.choose = () => assert.fail("opened details");
+    runInNewContext('selection = {name:"other"}', ctx);
+    const root = scope === ":workspace";
+    const dep = {
+      name: "time",
+      key: root ? "clock" : "time",
+      member: "app",
+      kind: "dev",
+      registry: true,
+      shared: root,
+      version: "1.0.0",
+      req: "^1.0.0",
+      defaults: false,
+      features: ["std"],
+    };
+    const row = { name: dep.name, key: dep.key, refs: [dep], latest: "1.1.0" };
+    const line = ctx.group("Installed", [row], "").children[1];
+    const [select, update, current, remove] = line.children;
+    assert.equal(select.tag, "button");
+    assert.equal(select.children.length, 1);
+    assert.equal(select.children[0].textContent, row.key);
+    assert.equal(update.tag, "button");
+    assert.equal(current.tag, "small");
+    assert.equal(current.textContent, root ? dep.req : dep.version);
+    assert.match(update["aria-label"], /Update .*1\.1\.0/);
+    assert.match(remove["aria-label"], /Remove /);
+    update.onclick();
+    remove.onclick();
+    assert.equal(sent.length, 2);
+    for (const request of sent) {
+      assert.equal(request.op, "preview");
+      assert.equal(request.name, "time");
+      assert.equal(request.key, dep.key);
+      assert.equal(request.kind, root ? "normal" : "dev");
+      assert.equal(request.destination, root ? "root" : "member");
+      assert.deepEqual([...request.members], root ? [] : ["app"]);
+    }
+    assert.equal(sent[0].action, root ? "update" : "upgrade");
+    assert.equal(sent[0].version, "1.1.0");
+    assert.equal(sent[0].defaults, false);
+    assert.deepEqual([...sent[0].features], ["std"]);
+    assert.equal(sent[1].action, "remove");
+    assert.equal(sent[1].version, "");
+    runInNewContext('memberChanges.set("app",false)', ctx);
+    remove.onclick();
+    assert.equal(sent.length, 2);
+  }
+});
+
+test("the source and current version separate Update from Remove", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "app";
+  ctx.sourceBadge = () => "Workspace";
+  const dep = {
+    name: "time",
+    member: "app",
+    registry: true,
+    shared: true,
+    version: "1.0.0",
+  };
+  const row = { name: dep.name, refs: [dep], latest: "1.1.0" };
+  const line = ctx.group("Installed", [row], "").children[1];
+  assert.deepEqual(
+    line.children.map((el) => el.className || el.tag),
+    ["item", "rowAction new", "source", "small", "rowAction rowRemove"],
+  );
+});
+
+test("row shortcuts respect scope, declaration type and update availability", () => {
+  const { ctx, $ } = renderPanel();
+  runInNewContext("data.hasWorkspace = true", ctx);
+  const dep = {
+    name: "serde",
+    key: "serde",
+    member: "app",
+    kind: "normal",
+    registry: true,
+    shared: true,
+  };
+  const line = (refs, latest) =>
+    ctx.group("Installed", [{ name: "serde", refs, latest }], "").children[1];
+  $("scope").value = "";
+  assert.equal(line([dep]).className, "item");
+  $("scope").value = "app";
+  assert.equal(line([dep, dep]).className, "item");
+  assert.equal(line([{ ...dep, target: "cfg(unix)" }]).className, "item");
+  assert.equal(line().className, "item");
+  assert.equal(line([dep]).children.length, 2);
+  assert.equal(line([{ ...dep, registry: false }]).children.length, 2);
+  const sent = [];
+  ctx.request = (op, fields) => sent.push({ op, ...fields });
+  line([dep], "1.1.0").children[1].onclick();
+  assert.equal(sent[0].action, "update");
+});
+
+test("workspace removal previews the selected key and waits for confirmation", () => {
+  const { ctx, $, sent } = renderPanel();
+  ctx.WORKSPACE = $("scope").value = ":workspace";
+  ctx.request = (op, fields) => sent.push({ op, ...fields });
+  $("features").querySelectorAll = $("members").querySelectorAll = () => [];
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  const pills = new Set();
+  $("installed").classList = {
+    toggle(name, on) {
+      if (on) pills.add(name);
+      else pills.delete(name);
+    },
+  };
+  $("kind").value = "normal";
+  runInNewContext(
+    'showSourceIcon = filterFlags = () => {}; selection={name:"time",key:"clock",refs:[{registry:false, req:"^1", inheritors:["a"]}]}; controls()',
+    ctx,
+  );
+  assert.equal($("remove").hidden, false);
+  assert.equal($("removeLabel").textContent, "Remove from workspace");
+  assert.equal($("installed").textContent, "Declared ^1");
+  assert.deepEqual([...pills], ["declaredPill"]);
+  runInNewContext('memberChanges.set("a",false); memberControls()', ctx);
+  assert.equal($("remove").disabled, true);
+  runInNewContext("memberChanges.clear(); memberControls()", ctx);
+  assert.equal($("remove").disabled, false);
+  $("remove").onclick();
+  assert.equal(sent[0].op, "preview");
+  assert.equal(sent[0].destination, "root");
+  assert.equal(sent[0].key, "clock");
+  assert.equal(sent[0].action, "remove");
+  ctx.report({
+    preview: "diff",
+    summary: "Remove clock",
+    confirmation: "Remove from workspace",
+    token: "preview-id",
+  });
+  assert.equal(sent[1], "review:open");
+  ctx.reviewMessage("review:ready");
+  assert.equal(
+    JSON.parse(sent[2].slice("review:data:".length)).confirmation,
+    "Remove from workspace",
+  );
+  ctx.reviewMessage("review:apply:old");
+  assert.equal(sent.length, 3);
+  ctx.reviewMessage("review:apply:preview-id");
+  ctx.reviewMessage("review:closed");
+  assert.equal(sent.length, 4);
+  assert.equal(sent[3].op, "apply");
+  assert.equal(sent[3].token, "preview-id");
+});
+
+test("closing a review cancels once and ignores late confirmations", () => {
+  const { ctx, sent } = renderPanel();
+  ctx.request = (op) => sent.push(op);
+  ctx.report({ preview: "$ cargo update", token: "abc" });
+  ctx.reviewMessage("review:closed");
+  ctx.reviewMessage("review:apply:abc");
+  assert.deepEqual(sent, ["review:open", "cancel"]);
+});
+
+test("only Available omits the group count for empty and populated lists", () => {
+  const { ctx } = renderPanel();
+  for (const rows of [[], [{ name: "serde" }]]) {
+    for (const label of [
+      "Available",
+      "Installed",
+      "Workspace dependencies",
+      "Transitive",
+    ]) {
+      const heading = ctx.group(label, rows, "").children[0].children[0];
+      assert.equal(heading.children[0], label);
+      if (label === "Available") assert.equal(heading.children.length, 1);
+      else assert.equal(heading.children[1].textContent, rows.length);
+    }
+  }
+});
+
+test("optional header and Info links follow each selection independently", () => {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext('selection={name:"serde"};', ctx);
+  const docs = "https://docs.rs/serde";
+  const homepage = "https://example.org/";
+  const repository = "https://example.org/repo";
+  for (const [fields, labels, urls] of [
+    [
+      { docs, homepage, repository },
+      ["Docs", "Homepage", "Repository"],
+      [docs, homepage, repository],
+    ],
+    [
+      { docs, homepage: null, repository },
+      ["Docs", "Repository"],
+      [docs, repository],
+    ],
+    [{ homepage, repository: "javascript:alert(1)" }, ["Homepage"], [homepage]],
+    [
+      { homepage: "file:///temp", repository: "https://user@example.org" },
+      [],
+      [],
+    ],
+    [{}, [], []],
+  ]) {
+    ctx.metadata(fields);
+    const header = $("crateLinks");
+    assert.equal(header.hidden, !urls.length);
+    assert.deepEqual(
+      header.children.map((a) => a.textContent),
+      labels,
+    );
+    assert.equal(sent.length, 0);
+    for (const [index, url] of urls.entries()) {
+      const info = $("info").children[2 * index + 1].children[0];
+      assert.equal(info.textContent, url);
+      for (const link of [header.children[index], info]) {
+        assert.equal(link.href, url);
+        link.onclick({ preventDefault() {} });
+        assert.equal(sent.shift(), "docs:" + url);
+      }
+    }
+  }
+});
+
+test("header and Info open the current documentation only on click", () => {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext('selection={name:"serde"};', ctx);
+  const url = "https://docs.rs/serde";
+  ctx.metadata({ docs: url });
+  const header = $("crateLinks").children[0],
+    info = $("info").children[1].children[0];
+  assert.equal(header?.textContent, "Docs");
+  assert.equal(info?.textContent, url);
+  assert.equal(sent.length, 0);
+  for (const link of [header, info]) {
+    assert.equal(link.tag, "a");
+    assert.equal(link.href, url);
+    let prevented = false;
+    link.onclick({
+      preventDefault() {
+        prevented = true;
+      },
+    });
+    assert.ok(prevented);
+  }
+  assert.deepEqual(sent, ["docs:" + url, "docs:" + url]);
+  for (const invalid of [
+    undefined,
+    "javascript:alert(1)",
+    "https://user@example.org",
+    "/local",
+    "https://",
+  ]) {
+    ctx.metadata({ docs: invalid });
+    assert.equal($("crateLinks").children.length, 0);
+    assert.equal($("info").children[0].textContent, "Crate");
+  }
+});
+
+function detailsPanel() {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  $("scope").value = ":workspace";
+  $("installed").classList = { toggle() {} };
+  $("filter").value = "";
+  ctx.list = () => {};
+  const popup = $("versionList");
+  popup.showPopover = () => popup.onbeforetoggle({ newState: "open" });
+  popup.hidePopover = () => popup.onbeforetoggle({ newState: "closed" });
+  $("version").focus = () => {};
+  ctx.request = (op, fields) => {
+    sent.push({ op, ...fields });
+    ctx.report({ busy: op });
+  };
+  const row = { name: "sample", version: "1" };
+  const finish = (msg) => {
+    ctx.report(msg);
+    ctx.report({ done: true });
+  };
+  ctx.choose(row);
+  assert.equal(sent[0].versionsOnly ?? false, false);
+  finish({
+    details: {
+      name: row.name,
+      description: "Cached",
+      docs: "https://docs.rs/sample",
+      versions: [{ version: "1", license: "MIT", features: ["std"] }],
+    },
+  });
+  return { ctx, $, sent, row, finish };
+}
+
+test("version labels include UTC dates without changing Cargo values", () => {
+  const { ctx, $, sent } = detailsPanel();
+  ctx.showVersions(
+    {
+      versions: [
+        { version: "0.5.2", publishedAt: "2026-12-07T06:04:29.892185Z" },
+        { version: "0.5.1", publishedAt: "2026-03-19T23:30:00-05:00" },
+        { version: "0.5.0" },
+        { version: "0.4.0", publishedAt: "invalid" },
+      ],
+    },
+    "0.5.1",
+  );
+  const labels = (element) => element.children.map((node) => node.textContent);
+  assert.deepEqual(labels($("version")), ["0.5.1", "(2026-03-20)"]);
+  assert.equal($("version").children[1].className, "versionDate");
+  assert.deepEqual($("versionList").children.map(labels), [
+    ["0.5.2", "(2026-12-07)"],
+    ["0.5.1", "(2026-03-20)"],
+    ["0.5.0"],
+    ["0.4.0"],
+  ]);
+  assert.equal($("version").value, "0.5.1");
+  ctx.preview(false);
+  assert.equal(sent.at(-1).version, "0.5.1");
+});
+
+test("typing a version prefix navigates long lists without committing until Enter", () => {
+  const { ctx, $ } = detailsPanel();
+  ctx.showVersions(
+    {
+      versions: ["1.20", "1.11", "1.10"].map((version) => ({
+        version,
+        features: [],
+      })),
+    },
+    "1.20",
+  );
+  const picker = $("version");
+  for (const key of "1.11")
+    picker.onkeydown({ key, timeStamp: 100, preventDefault() {} });
+  assert.equal(picker.value, "1.20");
+  assert.equal(picker["aria-activedescendant"], "version-1");
+  picker.onkeydown({ key: "Enter", preventDefault() {} });
+  assert.equal(picker.value, "1.11");
+});
+
+test("version picker separates keyboard navigation from selection and supports clicking", () => {
+  const { ctx, $ } = detailsPanel();
+  const picker = $("version"),
+    popup = $("versionList");
+  const entries = ["2", "1", "0"].map((version) => ({ version, features: [] }));
+  ctx.showVersions({ versions: entries }, "1");
+  const key = (key) => picker.onkeydown({ key, preventDefault() {} });
+  key("ArrowDown");
+  key("End");
+  assert.equal(picker.value, "1");
+  key("Escape");
+  assert.equal(picker["aria-expanded"], "false");
+  assert.equal(picker.value, "1");
+  key("ArrowUp");
+  key("Home");
+  key("Enter");
+  assert.equal(picker.value, "2");
+  assert.equal($("versionList").children[0]["aria-selected"], "true");
+  key("ArrowDown");
+  popup.children[2].onclick();
+  assert.equal(picker.value, "0");
+  assert.equal(picker["aria-expanded"], "false");
+});
+
+test("reopening shows cached tabs during a versions-only refresh", () => {
+  const { ctx, $, sent, row, finish } = detailsPanel();
+  ctx.choose(row);
+  assert.equal($("description").textContent, "Cached");
+  assert.equal($("available").children[0].children[0].value, "std");
+  assert.equal($("license").textContent, "MIT");
+  assert.equal(sent[1].versionsOnly, true);
+  assert.equal($("version").disabled, true);
+  assert.equal($("featureBox").disabled, true);
+  $("filter").value = "st";
+  ctx.showTab($("tabInfo"));
+  ctx.showTab = () => assert.fail("changed tabs during refresh");
+  finish({
+    details: {
+      name: row.name,
+      versions: [{ version: "2", features: ["stream"] }],
+    },
+  });
+  assert.equal($("version").value, "2");
+  assert.equal($("version").disabled, false);
+  assert.equal($("primary").disabled, false);
+  assert.equal($("filter").value, "st");
+  assert.equal($("description").textContent, "Cached");
+  assert.equal($("crateLinks").children.length, 1);
+});
+
+test("failed refresh keeps cached details read-only until retry", () => {
+  const { ctx, $, row, finish } = detailsPanel();
+  ctx.choose(row);
+  finish({ error: "Offline" });
+  assert.equal($("description").textContent, "Cached");
+  assert.match($("status").textContent, /Offline/);
+  assert.equal($("version").disabled, true);
+  assert.equal($("primary").disabled, true);
+  ctx.choose(row);
+  finish({
+    details: { name: row.name, versions: [{ version: "1", features: [] }] },
+  });
+  assert.equal($("version").disabled, false);
+  assert.doesNotMatch($("status").textContent, /Offline/);
+});
+
+test("late registry responses cannot replace same-name local metadata", () => {
+  const { ctx, $, row, sent, finish } = detailsPanel();
+  ctx.choose(row);
+  ctx.choose({ ...row, registry: false, description: "Local" });
+  finish({ details: { name: row.name, versions: [] } });
+  assert.equal($("description").textContent, "Local");
+  assert.equal(sent.length, 2);
+});
+
+test("newly installed version takes precedence over the cached list", () => {
+  const { ctx, $, row, finish } = detailsPanel();
+  ctx.choose({
+    ...row,
+    refs: [{ version: "2", features: [], inheritors: [] }],
+  });
+  finish({
+    details: {
+      name: row.name,
+      versions: [
+        { version: "2", features: [] },
+        { version: "1", features: [] },
+      ],
+    },
+  });
+  assert.equal($("version").value, "2");
+  assert.equal($("primary").disabled, true);
+});
+
+test("committing composed text starts one debounced search for moon", () => {
+  const { $, type, flush, sent } = panel();
+  type("moon", true);
+  flush();
+  assert.deepEqual(sent, []);
+  $("query").dispatchEvent(new Event("compositionend"));
+  flush();
+  assert.deepEqual(sent, [["search", "moon"]]);
+});
+
+test("Available shows search progress, errors, retry and the registry results", () => {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  $("scope").value = ":workspace";
+  $("query").value = "moon";
+  $("list").scrollTop = 300;
+  ctx.request = (op, fields) => {
+    sent.push(fields.query);
+    ctx.report({ busy: op });
+  };
+  ctx.clearTimeout = () => {};
+  let timer;
+  ctx.setTimeout = (fn) => {
+    timer = fn;
+  };
+  const available = () => $("list").children[1];
+  $("query").oninput({});
+  timer();
+  assert.match(available().children[1].textContent, /Searching/);
+  ctx.report({ error: "Offline" });
+  ctx.report({ done: true });
+  assert.match(available().children[1].textContent, /Offline/);
+  available().children[2].onclick();
+  assert.deepEqual(sent, ["moon", "moon"]);
+  ctx.report({ results: [{ name: "moon" }, { name: "ricemath-sky" }] });
+  ctx.report({ done: true });
+  assert.equal($("list").scrollTop, 0);
+  assert.equal(available().open, true);
+  assert.equal(available().children[1].dataset.name, "moon");
+  assert.equal(available().children.length, 2);
+  $("query").value = "xyz";
+  $("query").oninput({});
+  timer();
+  ctx.report({ results: [] });
+  ctx.report({ done: true });
+  assert.match(available().children[1].textContent, /No results/);
+});
+
+test("category pills immediately search the slug and clear on the next selection", () => {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  ctx.clearTimeout = () => {};
+  ctx.request = (op, fields) => sent.push({ op, ...fields });
+  $("query").focus = () => {};
+  $("query").value = "";
+  $("scope").value = ":workspace";
+  runInNewContext('selection={name:"demo"}', ctx);
+  const slug = "development-tools::cargo-plugins";
+  ctx.metadata({ categories: [slug] });
+  const pill = $("categories").children[0];
+  assert.equal(pill.textContent, slug);
+  pill.onclick();
+  assert.equal($("query").value, "category:" + slug);
+  assert.equal(sent[0].op, "search");
+  assert.deepEqual(Array.from(sent[0].categories), [slug]);
+  $("query").value = "cargo keyword:cli";
+  pill.onclick();
+  pill.onclick();
+  assert.equal($("query").value, "cargo keyword:cli category:" + slug);
+  assert.equal(sent[1].query, "cargo");
+  assert.deepEqual(Array.from(sent[1].keywords), ["cli"]);
+  runInNewContext('selection={name:"local"}', ctx);
+  ctx.metadata({});
+  assert.equal($("categories").hidden, true);
+  assert.equal($("categories").children.length, 0);
+});
+
+test("typed filters debounce, wait for a value and keep the original query for response matching", () => {
+  const { type, flush, sent, report, results } = panel();
+  type("keyword:");
+  flush();
+  assert.deepEqual(sent, []);
+  type("keyword:emb");
+  type("keyword:embedded");
+  assert.deepEqual(sent, []);
+  flush();
+  assert.deepEqual(sent, [["search", ""]]);
+  report({ results: [{ name: "example" }] });
+  report({ done: true });
+  assert.equal(results(), 1);
+  type("name:moon");
+  flush();
+  assert.deepEqual(sent.at(-1), ["search", "moon"]);
+});
+
+test("combined filters work in either order and deduplicate terms", () => {
+  const { ctx } = renderPanel();
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  const category = "development-tools::cargo-plugins";
+  for (const query of [
+    "category:" +
+      category +
+      " name:Cargo keyword:c++ keyword:build category:embedded tools",
+    "cargo tools category:embedded keyword:build category:" +
+      category +
+      " keyword:c++ keyword:C++ category:embedded",
+  ]) {
+    const fields = ctx.searchFilter(query);
+    assert.equal(fields.query, "cargo tools");
+    assert.deepEqual(Array.from(fields.keywords).sort(), ["build", "c++"]);
+    assert.deepEqual(Array.from(fields.categories).sort(), [
+      category,
+      "embedded",
+    ]);
+  }
+});
+
+test("incomplete filters never submit a partial search", () => {
+  const { type, flush, sent } = panel();
+  for (const input of [
+    "moon keyword:",
+    "category: keyword:async",
+    "category:embedded name:",
+  ]) {
+    type(input);
+    flush();
+  }
+  assert.deepEqual(sent, []);
+});
+
+function scrollingPanel(query) {
+  const { ctx, $, sent } = renderPanel();
+  runInNewContext(
+    readFileSync(
+      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
+      "utf8",
+    ),
+    ctx,
+  );
+  $("scope").value = ":workspace";
+  $("query").value = query;
+  const pane = $("list");
+  pane.clientHeight = 200;
+  pane.getBoundingClientRect = () => ({ top: 0, bottom: 200 });
+  ctx.clearTimeout = () => {};
+  ctx.request = (op, fields) => {
+    sent.push(fields);
+    ctx.report({ busy: op });
+  };
+  const finish = (msg) => {
+    ctx.report(msg);
+    ctx.report({ done: true });
+  };
+  const available = () => pane.children[1];
+  ctx.searchCrates();
+  return { ctx, $, sent, finish, available };
+}
+
+test("scroll loads each cursor once, retries failed pages and ignores stale pages", () => {
+  const { ctx, $, sent, finish, available } = scrollingPanel(
+    "category:embedded moon",
+  );
+  const scroll = (bottom) => {
+    available().getBoundingClientRect = () => ({ bottom });
+    ctx.updateAvailable();
+  };
+  finish({ results: [{ name: "moon" }], nextCursor: "a" });
+  scroll(1000);
+  assert.equal(sent.length, 1);
+  scroll(230);
+  scroll(220);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1].cursor, "a");
+  assert.equal(sent[1].categories[0], "embedded");
+  finish({ error: "Offline" });
+  assert.equal(available().children[1].dataset.name, "moon");
+  available().children.at(-1).onclick();
+  assert.equal(sent[2].cursor, "a");
+  finish({ results: [{ name: "moon" }, { name: "moons" }], nextCursor: "b" });
+  assert.deepEqual(
+    available()
+      .children.filter((c) => c.dataset.name)
+      .map((c) => c.dataset.name),
+    ["moon", "moons"],
+  );
+  scroll(200);
+  assert.equal(sent[3].cursor, "b");
+  $("query").value = "other";
+  ctx.searchCrates();
+  finish({ results: [{ name: "moon3" }], nextCursor: "c" });
+  assert.equal(sent[4].cursor, undefined);
+  finish({ results: [{ name: "other" }] });
+  scroll(100);
+  assert.equal(sent.length, 5);
+  assert.equal(available().children[1].dataset.name, "other");
+});
+
+test("only a pending next page shows three decorative rows after existing crates", () => {
+  const { ctx, $, finish, available } = scrollingPanel("moon");
+  const skeletons = () =>
+    available().children.filter((c) => c.className === "pageSkeleton");
+  ctx.list();
+  assert.equal(skeletons().length, 0);
+  finish({ results: [{ name: "moon" }], nextCursor: "a" });
+  const row = available().children[1];
+  assert.equal(skeletons().length, 0);
+  ctx.loadMore();
+  assert.equal(available().children[1], row);
+  assert.equal(skeletons().length, 1);
+  assert.equal(skeletons()[0].children.length, 3);
+  assert.equal(skeletons()[0]["aria-hidden"], "true");
+  assert.equal(available()["aria-busy"], "true");
+  ctx.list();
+  assert.equal(skeletons().length, 1);
+  finish({ error: "Offline" });
+  assert.equal(skeletons().length, 0);
+  available().children.at(-1).onclick();
+  assert.equal(skeletons().length, 1);
+  finish({ results: [{ name: "moons" }], nextCursor: "b" });
+  assert.equal(skeletons().length, 0);
+  ctx.loadMore();
+  $("query").value = "other";
+  ctx.scheduleSearch({ isComposing: true });
+  assert.equal(skeletons().length, 0);
+  finish({ results: [{ name: "moon3" }] });
+  assert.equal(skeletons().length, 0);
+});
+
+test("a large Available group renders a bounded window around the viewport", () => {
+  const { ctx } = renderPanel();
+  const rows = Array.from({ length: 5000 }, (_, i) => ({ name: "crate-" + i }));
+  const box = ctx.group("Available", rows, "");
+  assert.ok(box.children.length < 50);
+  const [start, end] = ctx.visibleRange(rows.length, 32000, 320, 32);
+  assert.ok(start <= 1000 && end >= 1010 && end - start < 40);
+  assert.equal(ctx.visibleRange(rows.length, 159680, 320, 32)[1], 5000);
+});
+
+test("filtered pages skip empty batches and stop automatic requests after three misses", () => {
+  const { ctx, sent, finish, available } = scrollingPanel("moon");
+  for (let i = 0; i < 5; i++) {
+    finish({
+      results: i === 1 ? [{ name: "moon" }] : [],
+      nextCursor: String(i + 1),
+    });
+    const box = available();
+    box.getBoundingClientRect = () => ({ bottom: 120 });
+    box.open = false;
+    ctx.updateAvailable();
+    assert.equal(sent.length, i + 1);
+    box.open = true;
+    ctx.updateAvailable();
+  }
+  assert.equal(sent.length, 5);
+  available().children.at(-1).onclick();
+  assert.equal(sent.at(-1).cursor, "5");
+});
+
+test("download totals survive cache refresh and selected counts track the version", () => {
+  const { ctx, $, finish } = detailsPanel();
+  const row = { name: "moon", version: "1.0.0" };
+  ctx.choose(row);
+  const versions = [
+    { version: "1.0.0", features: [], downloads: 78433 },
+    { version: "0.9.0", features: [], downloads: 0 },
+  ];
+  finish({ details: { ...row, downloads: 7518459, versions } });
+  assert.equal($("downloadCount").textContent, "7.52M");
+  assert.equal($("totalDownloads").textContent, "7,518,459");
+  assert.equal($("versionDownloads").textContent, "78,433");
+  $("versionList").children[1].click();
+  assert.equal($("versionDownloads").textContent, "0");
+  assert.match($("versionDownloadsLabel").textContent, /0\.9\.0/);
+  ctx.choose(row);
+  finish({
+    details: {
+      name: row.name,
+      versions: [{ ...versions[0], downloads: 80000 }],
+    },
+  });
+  assert.equal($("versionDownloads").textContent, "80,000");
+  assert.equal($("totalDownloads").textContent, "7,518,459");
+  ctx.choose({ name: "local", registry: false });
+  assert.equal($("downloadLine").hidden, true);
+  assert.equal($("downloadInfo").hidden, true);
+});

@@ -1,0 +1,223 @@
+:root {
+  color-scheme: light dark;
+  --line: var(--openidea-border, light-dark(#d6dae0, #383e48));
+  --dim: var(--openidea-fg-muted, light-dark(#515e70, #adb7c5));
+  --surface: var(--openidea-bg-elevated, light-dark(#f5f7fa, #272c35));
+  --field: var(--openidea-bg-input, light-dark(#fff, #1b1e25));
+  --accent: var(--openidea-accent, #326ac4);
+  --active: var(--openidea-bg-selected, light-dark(#deebff, #283e59));
+  --link: var(--openidea-link, light-dark(#095dbc, #82bbff));
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+}
+* {
+  box-sizing: border-box;
+  min-width: 0;
+}
+[hidden] {
+  display: none !important;
+}
+body {
+  margin: 0;
+  height: 100vh;
+  display: flex;
+  flex-direction: column;
+  background: var(--openidea-bg, light-dark(#fff, #1f232b));
+  color: var(--openidea-fg, light-dark(#222936, #e0e5ee));
+  font: var(--openidea-font-size, 13px)/1.45 var(--openidea-font-ui, system-ui);
+  overflow-wrap: anywhere;
+}
+button,
+select,
+input {
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--field);
+  color: inherit;
+  padding: 5px 9px;
+  font: inherit;
+  max-width: 100%;
+}
+button,
+select {
+  cursor: pointer;
+}
+.iconButton {
+  display: grid;
+  place-items: center;
+  background: transparent;
+  border: 0;
+  padding: 5px;
+}
+.iconButton:hover:enabled {
+  background: var(--active);
+}
+.iconButton svg {
+  width: 18px;
+  height: 18px;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  fill: none;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+select {
+  --select-height: 29px;
+  -webkit-appearance: none;
+  appearance: none;
+  height: var(--select-height);
+  padding-block: 0;
+  padding-inline: 8px 26px;
+  line-height: calc(var(--select-height) - 2px);
+  background-image:
+    linear-gradient(45deg, transparent 50%, currentColor 50%),
+    linear-gradient(135deg, currentColor 50%, transparent 50%);
+  background-position:
+    right 13px center,
+    right 8px center;
+  background-size: 5px 5px;
+  background-repeat: no-repeat;
+  text-overflow: ellipsis;
+}
+@media (forced-colors: active) {
+  select {
+    appearance: auto;
+    background-image: none;
+    padding-inline-end: 0;
+  }
+}
+button:hover:not(:disabled) {
+  background: var(--openidea-bg-hover, var(--active));
+}
+button:disabled {
+  opacity: 0.53;
+  cursor: default;
+}
+.primary,
+.primary:hover:not(:disabled) {
+  background: var(--accent);
+  border-color: transparent;
+  color: var(--openidea-fg-on-accent, #fff);
+  font-weight: 600;
+}
+.primary:hover {
+  filter: brightness(1.1);
+}
+:focus-visible {
+  outline: 2px solid var(--openidea-focus-ring, var(--link));
+  outline-offset: -2px;
+}
+header,
+footer,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+header,
+footer {
+  padding: 6px 10px;
+  background: var(--surface);
+}
+header {
+  border-bottom: 1px solid var(--line);
+}
+body > header {
+  min-height: var(--openidea-corner-inset-height, 0px);
+  padding-right: calc(10px + var(--openidea-corner-inset-width, 0px));
+}
+footer {
+  border-top: 1px solid var(--line);
+}
+.grow {
+  flex: 1 1 120px;
+}
+main {
+  display: grid;
+  grid-template-columns: minmax(245px, 32%) 1fr;
+  flex: 1;
+  min-height: 0;
+}
+aside,
+section {
+  overflow: auto;
+  padding: 12px;
+}
+aside {
+  border-right: 1px solid var(--line);
+}
+h2,
+p,
+pre {
+  margin: 0 0 9px;
+}
+h2 {
+  font-size: 1.1em;
+}
+small,
+label,
+.muted {
+  color: var(--dim);
+  font-size: 0.94em;
+}
+.stack {
+  display: grid;
+  gap: 7px;
+  align-content: start;
+}
+.stack > select {
+  width: 100%;
+}
+pre,
+code {
+  font-family: var(--openidea-font-mono, monospace);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+pre {
+  background: var(--field);
+  padding: 9px;
+  overflow: auto;
+  tab-size: 2;
+}
+.error {
+  color: var(--openidea-danger, light-dark(#ac2424, #ff948c));
+}
+dialog {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: inherit;
+  width: min(600px, 94%);
+  max-height: 90vh;
+  padding: 14px;
+}
+dialog::backdrop {
+  background: #0007;
+}
+dialog pre {
+  max-height: 54vh;
+}
+@media (max-width: 550px) {
+  body {
+    height: auto;
+    min-height: 100vh;
+  }
+  main {
+    display: block;
+  }
+  aside {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    max-height: 45vh;
+  }
+  section {
+    min-height: 240px;
+  }
+}

@@ -1,0 +1,26 @@
+id = "santoro-mariano.electronics-toolkit"
+name = "Board Console"
+version = "0.1.0"
+description = "Monitors USB serial ports and uploads firmware using picotool, espflash, Arduino CLI, PlatformIO or dfu-util."
+authors = ["Mariano Santoro"]
+license = "MIT"
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:electronics"]
+
+[capabilities]
+required = ["project.read", "process:openidea-board-helper"]
+
+[capabilities.reasons]
+"project.read" = "Keeps each panel connected to its own project root."
+"process:openidea-board-helper" = "Runs the native Rust helper that monitors USB serial ports and uploads firmware using picotool, espflash, Arduino CLI, PlatformIO or dfu-util."
+
+[[contributes.views]]
+id = "electronics"
+title = "Board Console"
+location = "bottom"
+icon = "chip.svg"
+web = "web/index.html"
+header = "none"

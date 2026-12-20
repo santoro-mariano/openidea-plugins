@@ -1,0 +1,36 @@
+id = "santoro-mariano.rust-crate-manager"
+name = "Rust Crate Manager"
+version = "0.1.0"
+description = "Reads Cargo metadata, queries crates.io and applies confirmed Cargo dependency changes."
+authors = ["Mariano Santoro"]
+license = "MIT"
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:crates"]
+
+[capabilities]
+required = ["project.read", "process:cargo"]
+optional = ["net:crates.io", "project.write"]
+
+[capabilities.reasons]
+"project.read" = "Read workspace manifests and Cargo.lock to review dependency changes."
+"process:cargo" = "Read Cargo metadata, preview dependency changes and run confirmed Cargo operations."
+"net:crates.io" = "Search crates, load features and check public registry dependencies for updates."
+"project.write" = "Save confirmed workspace and member manifest edits."
+
+[[contributes.views]]
+id = "crates"
+title = "Rust Crate Manager"
+location = "bottom"
+icon = "crate.svg"
+web = "web/index.html"
+header = "none"
+
+[[contributes.dialogs]]
+id = "cargo-review"
+title = "Review Cargo changes"
+web = "web/review.html"
+width = 920
+height = 580

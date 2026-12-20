@@ -1,0 +1,586 @@
+use super::*;
+use serde::Deserialize;
+use toml_edit::{DocumentMut, InlineTable, Item};
+use workspace::{LOCK, ROOT, inherits, parse, section};
+
+type Files = BTreeMap<String, String>;
+#[derive(Default)]
+pub struct Plan {
+    token: String,
+    root: String,
+    before: Files,
+    edits: Files,
+    commands: Vec<Vec<String>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct Request {
+    action: String,
+    name: String,
+    key: Option<String>,
+    kind: String,
+    destination: Option<String>,
+    members: Vec<String>,
+    version: String,
+    features: Vec<String>,
+    defaults: Option<bool>,
+    changes: BTreeMap<String, bool>,
+    scope: Option<String>,
+    specs: Vec<String>,
+}
+#[derive(Default)]
+struct Review {
+    title: String,
+    summary: String,
+    inheritors: BTreeSet<String>,
+    confirmation: Option<&'static str>,
+}
+
+fn diff(before: &Files, after: &Files) -> String {
+    let mut paths: Vec<_> = after.keys().collect();
+    paths.sort_by_key(|p| p.as_str() != ROOT);
+    let mut result = String::new();
+    for path in paths {
+        let old = before.get(path).map(String::as_str).unwrap_or_default();
+        let new = &after[path];
+        if old != new {
+            result.push_str(
+                &similar::TextDiff::from_lines(old, new)
+                    .unified_diff()
+                    .header(path, path)
+                    .missing_newline_hint(false)
+                    .to_string(),
+            );
+            if !result.ends_with('\n') {
+                result.push('\n');
+            }
+        }
+    }
+    result
+}
+
+pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(Plan, Value)> {
+    let req: Request = serde_json::from_value(msg).map_err(|e| e.to_string())?;
+    let info = Workspace::load(project)?;
+    for (path, text) in &info.files {
+        check_saved(project, path, text)?;
+    }
+    let mut plan = Plan {
+        token: format!("{sequence:032x}"),
+        ..Default::default()
+    };
+    let mut review = Review::default();
+    match req.action.as_str() {
+        "updateAll" => plan.batch(&info, &req, &mut review)?,
+        "membership" => plan.membership(&info, &req, &mut review)?,
+        _ => plan.dependency(&info, &req, &mut review)?,
+    }
+    let mut output = vec![];
+    if !plan.edits.is_empty() {
+        output.push(diff(&info.files, &plan.edits));
+        if plan.edits.keys().any(|p| p != ROOT)
+            || req.action != "add"
+            || req.destination.as_deref() != Some("root")
+        {
+            plan.commands
+                .push(words(&["tree", "--workspace", "--depth", "0"]));
+        }
+    }
+    for cmd in &plan.commands {
+        output.push(format!("$ cargo {}", cmd.join(" ")));
+        if plan.edits.is_empty() {
+            let mut args = cmd.clone();
+            args.push("--dry-run".into());
+            output.push(cargo(project, &args)?.stderr.trim().to_owned());
+        }
+    }
+    let names: BTreeMap<_, _> = info.members.iter().map(|(m, p)| (p, m.as_str())).collect();
+    let files: BTreeMap<_, _> = plan
+        .edits
+        .keys()
+        .map(|p| (p, names.get(p).copied().unwrap_or("")))
+        .collect();
+    let reply = json!({"token":plan.token,"summary":review.summary,"title":review.title,"inheritors":review.inheritors,
+        "confirmation":review.confirmation,"files":files,"preview":output.join("\n")});
+    plan.before = info.files;
+    plan.root = info.root;
+    Ok((plan, reply))
+}
+
+impl Plan {
+    fn edit(
+        &mut self,
+        info: &Workspace,
+        path: &str,
+        change: impl FnOnce(&mut DocumentMut) -> Outcome<bool>,
+    ) -> Outcome<()> {
+        let original = self.edits.get(path).unwrap_or(&info.files[path]);
+        let mut doc = parse(original)?;
+        if change(&mut doc)? {
+            let mut text = doc.to_string();
+            if original.contains("\r\n") {
+                text = text.replace("\r\n", "\n").replace('\n', "\r\n");
+            }
+            parse(&text)?;
+            self.edits.insert(path.into(), text);
+        }
+        Ok(())
+    }
+
+    fn batch(&mut self, info: &Workspace, r: &Request, review: &mut Review) -> Outcome<()> {
+        let scope = r.scope.as_deref().ok_or("Missing scope")?;
+        let allowed: BTreeSet<_> = info
+            .candidates()
+            .filter(|d| {
+                scope.is_empty() || d.member == scope || (scope == ":workspace" && d.shared)
+            })
+            .map(|d| format!("{}@{}", d.name, d.version))
+            .collect();
+        if r.specs.is_empty() || !info.files.contains_key(LOCK) {
+            return Err("Choose available updates with a lockfile.".into());
+        }
+        let mut cmd = words(&["update"]);
+        let mut seen = BTreeSet::new();
+        for spec in &r.specs {
+            if !allowed.contains(spec) {
+                return Err("Dependencies changed. Refresh and preview again.".into());
+            }
+            if seen.insert(spec) {
+                cmd.extend(words(&["-p", spec]));
+            }
+        }
+        self.commands.push(cmd);
+        review.title = "Update workspace lockfile".into();
+        review.summary="Update Cargo.lock within existing Cargo.toml requirements. Pinned versions may stay unchanged.".into();
+        if info.has_workspace {
+            review
+                .summary
+                .push_str(" Other members share this lockfile.");
+        }
+        Ok(())
+    }
+
+    fn membership(&mut self, info: &Workspace, r: &Request, review: &mut Review) -> Outcome<()> {
+        let key = identifier(r.key.as_deref().unwrap_or_default())?;
+        let decl = info
+            .workspace_deps
+            .iter()
+            .find(|d| d.key == key && d.name == r.name && !r.changes.is_empty())
+            .ok_or("Choose a workspace declaration and members to change.")?;
+        review.title = format!("Change members for {key}");
+        review.summary = format!("Keep {key} in [workspace.dependencies].");
+        for (member, enable) in &r.changes {
+            let path = info.members.get(member).ok_or("Unknown member")?;
+            if decl.protected.contains_key(member) || decl.inheritors.contains(member) == *enable {
+                return Err(format!(
+                    "Cannot change {member}. Refresh and check its declaration."
+                ));
+            }
+            self.edit(info, path, |doc| {
+                if *enable {
+                    let mut fields = InlineTable::new();
+                    fields.insert("workspace", true.into());
+                    insert(doc.as_item_mut(), "dependencies", key, fields)?;
+                } else if !remove(doc.as_item_mut(), "dependencies", key, true) {
+                    return Err(format!("{key} is not inherited"));
+                }
+                Ok(true)
+            })?;
+            review.summary.push_str(&format!(
+                " {} {member}.",
+                if *enable { "Add to" } else { "Remove from" }
+            ));
+        }
+        Ok(())
+    }
+
+    fn remove_workspace(
+        &mut self,
+        info: &Workspace,
+        key: &str,
+        review: &mut Review,
+    ) -> Outcome<()> {
+        self.edit(info, ROOT, |doc| {
+            let ws = doc.get_mut("workspace").ok_or("Missing workspace")?;
+            if !remove(ws, "dependencies", key, false) {
+                return Err("Missing workspace declaration".into());
+            }
+            if let Some(table) = ws.as_table_mut()
+                && table.is_empty()
+            {
+                table.set_implicit(false);
+            }
+            Ok(true)
+        })?;
+        for (member, path) in &info.members {
+            self.edit(info, path, |doc| {
+                let mut changed = remove_uses(doc.as_item_mut(), key);
+                if let Some(targets) = doc.get_mut("target").and_then(Item::as_table_like_mut) {
+                    for (_, target) in targets.iter_mut() {
+                        changed |= remove_uses(target, key);
+                    }
+                }
+                if changed {
+                    review.inheritors.insert(member.clone());
+                }
+                Ok(changed)
+            })?;
+        }
+        review.title = format!("Remove {key} from workspace?");
+        review.confirmation = Some("Remove from workspace");
+        let count = review.inheritors.len();
+        review.summary = match count {
+            0 => "No members inherit this declaration.".into(),
+            1 => "Removes the shared declaration and one inherited use.".into(),
+            n => format!("Removes the shared declaration and inherited uses in {n} members."),
+        };
+        review
+            .summary
+            .push_str(" Direct dependencies stay unchanged. Cargo may update Cargo.lock.");
+        Ok(())
+    }
+
+    fn dependency(&mut self, info: &Workspace, r: &Request, review: &mut Review) -> Outcome<()> {
+        let name = identifier(&r.name)?;
+        let version = &r.version;
+        let action = r.action.as_str();
+        let section = section(&r.kind)?;
+        if !version.is_empty() {
+            semver::Version::parse(version).map_err(|_| "Invalid version")?;
+        }
+        if r.features.iter().any(|f| {
+            f.is_empty()
+                || f.starts_with(['-', '.', '+'])
+                || !f
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_.+-".contains(&b))
+        }) {
+            return Err("Invalid feature".into());
+        }
+        let destination = r.destination.as_deref().unwrap_or("member");
+        let key = r.key.as_deref().unwrap_or(name);
+        let declaration = info
+            .workspace_deps
+            .iter()
+            .find(|d| d.key == key && d.name == name);
+        let verb = match action {
+            "update" | "upgrade" => "Update",
+            "add" if version.is_empty() => "Configure",
+            "add" => "Add",
+            "remove" => "Remove",
+            _ => return Err("Unknown action".into()),
+        };
+        review.title = format!("{verb} {name}");
+        if !version.is_empty() {
+            review.title.push_str(&format!(" · {version}"));
+        }
+        if destination == "root" {
+            if !info.has_workspace || !r.members.is_empty() || r.kind != "normal" {
+                return Err("Workspace actions require the workspace root only".into());
+            }
+            match (action, declaration, version.is_empty()) {
+                ("remove", Some(_), true) => return self.remove_workspace(info, key, review),
+                ("add", None, false) if key == name => {
+                    self.add_root(info, name, r.fields(false))?;
+                    review.summary =
+                        "Declare at the workspace root only. No members will opt in.".into();
+                }
+                ("update", Some(d), false)
+                    if d.registry
+                        && !d.inheritors.is_empty()
+                        && !d.version.is_empty()
+                        && !d.version.contains(',') =>
+                {
+                    self.commands.push(words(&[
+                        "update",
+                        "-p",
+                        &format!("{name}@{}", d.version),
+                        "--precise",
+                        version,
+                    ]));
+                    review.summary = "Update Cargo.lock for ".to_owned()
+                        + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
+                }
+                _ => return Err("Choose a new declaration or a resolved workspace update.".into()),
+            }
+            return Ok(());
+        }
+        if !matches!(destination, "workspace" | "member")
+            || r.members.is_empty()
+            || r.members.iter().collect::<BTreeSet<_>>().len() != r.members.len()
+            || r.members.iter().any(|m| !info.members.contains_key(m))
+        {
+            return Err("Select valid workspace members".into());
+        }
+        let refs: Vec<_> = info.deps.iter().filter(|d| d.name == name).collect();
+        review.inheritors = refs
+            .iter()
+            .filter(|d| d.shared)
+            .map(|d| d.member.clone())
+            .collect();
+        let shared = destination == "workspace";
+        let existing_root = info.workspace_deps.iter().find(|d| d.key == name);
+        if shared || (action == "add" && !version.is_empty() && existing_root.is_some()) {
+            if action != "add"
+                || version.is_empty()
+                || refs
+                    .iter()
+                    .any(|d| r.members.contains(&d.member) && d.kind == r.kind)
+            {
+                return Err("Choose a new dependency to install".into());
+            }
+            let mut fields = r.fields(shared);
+            review.summary = format!(
+                "{} in {}",
+                if shared {
+                    "Inherit from workspace"
+                } else {
+                    "Install directly"
+                },
+                r.members.join(", ")
+            );
+            if shared {
+                if let Some(d) = existing_root {
+                    if !d.registry || d.name != name {
+                        return Err(
+                            "Cannot inherit a different source or renamed dependency".into()
+                        );
+                    }
+                    let defaults = r.defaults.unwrap_or(true);
+                    if !defaults && d.defaults {
+                        return Err("Default features are enabled by the workspace".into());
+                    }
+                    if defaults && !d.defaults {
+                        fields.insert("default-features", true.into());
+                    }
+                    review
+                        .summary
+                        .push_str(&format!(". Using existing workspace requirement {}", d.req));
+                } else {
+                    let mut root = r.fields(false);
+                    root.remove("features");
+                    self.add_root(info, name, root)?;
+                }
+            }
+            for member in &r.members {
+                self.edit(info, &info.members[member], |doc| {
+                    insert(doc.as_item_mut(), section, name, fields.clone())?;
+                    Ok(true)
+                })?;
+            }
+            return Ok(());
+        }
+        if action == "update" {
+            if version.is_empty()
+                || !r.members.iter().all(|m| {
+                    refs.iter()
+                        .any(|d| d.registry && d.member == *m && d.kind == r.kind)
+                })
+            {
+                return Err("Choose a registry version".into());
+            }
+            self.commands
+                .push(words(&["update", "-p", name, "--precise", version]));
+            return Ok(());
+        }
+        for member in &r.members {
+            let mut matches = refs
+                .iter()
+                .filter(|d| d.member == *member && d.kind == r.kind);
+            let existing = matches.next();
+            if matches.next().is_some() || existing.is_some_and(|d| d.target.is_some()) {
+                return Err("Edit target-specific dependencies in Cargo.toml".into());
+            }
+            let mut cmd = if action == "remove" {
+                let dep = existing.ok_or("Dependency not declared for this member and kind")?;
+                review.title = format!("Remove {name}?");
+                review.confirmation = Some("Remove dependency");
+                review.summary = format!("Remove {name} from {}.", r.members.join(", "));
+                words(&["remove", identifier(&dep.key)?])
+            } else {
+                if existing.is_some_and(|d| !d.registry || d.key != name) {
+                    return Err("Cannot replace a path, Git or renamed dependency".into());
+                }
+                if existing.is_some_and(|d| d.shared) && !version.is_empty() {
+                    return Err(
+                        "Change this shared requirement in the workspace Cargo.toml.".into(),
+                    );
+                }
+                if action == "upgrade" && (existing.is_none() || version.is_empty()) {
+                    return Err("Choose a version of an installed dependency".into());
+                }
+                let exact = action == "add" || existing.is_some_and(|d| d.req.starts_with('='));
+                let mut spec = name.to_owned();
+                if !version.is_empty() {
+                    spec.push_str(if exact { "@=" } else { "@" });
+                    spec.push_str(version);
+                }
+                let mut cmd = words(&[
+                    "add",
+                    &spec,
+                    if r.defaults.unwrap_or(true) {
+                        "--default-features"
+                    } else {
+                        "--no-default-features"
+                    },
+                ]);
+                if !r.features.is_empty() {
+                    cmd.extend(words(&["--features", &r.features.join(", ")]));
+                }
+                cmd
+            };
+            if r.kind != "normal" {
+                cmd.push(format!("--{}", r.kind));
+            }
+            cmd.extend(words(&["-p", member]));
+            self.commands.push(cmd);
+        }
+        Ok(())
+    }
+    fn add_root(&mut self, info: &Workspace, name: &str, fields: InlineTable) -> Outcome<()> {
+        self.edit(info, ROOT, |doc| {
+            insert(
+                doc.get_mut("workspace")
+                    .ok_or("No explicit Cargo workspace")?,
+                "dependencies",
+                name,
+                fields,
+            )?;
+            Ok(true)
+        })
+    }
+
+    pub fn apply(self, project: &host::Project, token: &Value) -> Outcome<Value> {
+        if token != &self.token || project.root().map_err(explain)? != self.root {
+            return Err("Preview the changes again.".into());
+        }
+        for (path, text) in &self.before {
+            check_saved(project, path, text)?;
+        }
+        if self.snapshot(project)? != self.before {
+            return Err("Files changed since preview. Refresh and preview again.".into());
+        }
+        let mut written = vec![];
+        let mut output = String::new();
+        let result: Outcome<()> = (|| {
+            for (path, content) in &self.edits {
+                replace(project, path, &self.before[path], content)?;
+                written.push(path);
+            }
+            for cmd in &self.commands {
+                output.push_str(&cargo(project, cmd)?.stderr);
+            }
+            Ok(())
+        })();
+        let mut error = result.err();
+        if let Some(reason) = &mut error {
+            for path in written.into_iter().rev() {
+                if let Err(e) = replace(project, path, &self.edits[path], &self.before[path]) {
+                    reason.push_str(&format!("\nCould not restore {path}. {e}"));
+                }
+            }
+        }
+        let mut changes = diff(&self.before, &self.snapshot(project)?);
+        if changes.is_empty() {
+            changes = if output.is_empty() {
+                "No changes.".into()
+            } else {
+                output
+            };
+        }
+        Ok(json!({"diff":changes.chars().take(60000).collect::<String>(),"error":error}))
+    }
+    fn snapshot(&self, project: &host::Project) -> Outcome<Files> {
+        let mut files = Files::new();
+        for path in self.before.keys().filter(|p| p.as_str() != LOCK) {
+            files.insert(path.clone(), project.read_file(path).map_err(explain)?);
+        }
+        if project.exists(LOCK).map_err(explain)? {
+            files.insert(LOCK.into(), project.read_file(LOCK).map_err(explain)?);
+        }
+        Ok(files)
+    }
+}
+
+fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {
+    let bytes = project.read_bytes(path).map_err(explain)?;
+    let disk = std::str::from_utf8(&bytes)
+        .map_err(|e| e.to_string())?
+        .trim_start_matches('\u{feff}');
+    if disk != text && disk.replace("\r\n", "\n") != text.replace("\r\n", "\n") {
+        return Err(format!(
+            "{path} changed or has unsaved edits. Save and preview again."
+        ));
+    }
+    Ok(())
+}
+
+fn replace(project: &host::Project, path: &str, expected: &str, content: &str) -> Outcome<()> {
+    if project.read_file(path).map_err(explain)? != expected {
+        return Err(format!("{path} changed during apply"));
+    }
+    project.write_file(path, content).map_err(explain)
+}
+
+impl Request {
+    fn fields(&self, shared: bool) -> InlineTable {
+        let mut fields = InlineTable::new();
+        if shared {
+            fields.insert("workspace", true.into());
+        } else {
+            fields.insert("version", format!("={}", self.version).into());
+            if self.defaults == Some(false) {
+                fields.insert("default-features", false.into());
+            }
+        }
+        if !self.features.is_empty() {
+            fields.insert(
+                "features",
+                self.features
+                    .iter()
+                    .cloned()
+                    .collect::<toml_edit::Array>()
+                    .into(),
+            );
+        }
+        fields
+    }
+}
+fn insert(parent: &mut Item, section: &str, key: &str, fields: InlineTable) -> Outcome<()> {
+    let table = parent.as_table_like_mut().ok_or("Invalid manifest")?;
+    if !table.contains_key(section) {
+        table.insert(section, toml_edit::table());
+    }
+    let deps = table
+        .get_mut(section)
+        .and_then(Item::as_table_like_mut)
+        .ok_or("Invalid dependencies")?;
+    if deps.contains_key(key) {
+        return Err(format!("{key} already exists in [{section}]"));
+    }
+    deps.insert(key, toml_edit::value(fields));
+    Ok(())
+}
+fn remove(parent: &mut Item, section: &str, key: &str, shared: bool) -> bool {
+    let Some(deps) = parent.get_mut(section).and_then(Item::as_table_like_mut) else {
+        return false;
+    };
+    if shared && !deps.get(key).is_some_and(inherits) {
+        return false;
+    }
+    deps.remove(key).is_some()
+}
+fn remove_uses(parent: &mut Item, key: &str) -> bool {
+    let mut changed = false;
+    for section in [
+        "dependencies",
+        "dev-dependencies",
+        "build-dependencies",
+        "dev_dependencies",
+        "build_dependencies",
+    ] {
+        changed |= remove(parent, section, key, true);
+    }
+    changed
+}
