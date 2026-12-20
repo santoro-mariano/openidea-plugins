@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-20
+
+### Changed
+
+- feat(board-console): bundle the helper and preview upload targets
+
 ## [0.1.2](https://github.com/santoro-mariano/openidea-plugins/compare/rust-crate-manager-v0.1.1...rust-crate-manager-v0.1.2) - 2026-12-20
 
 ### Fixed
