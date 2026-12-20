@@ -30,6 +30,21 @@ fn range(src: &str, span: Span) -> Range {
     )
 }
 
+fn directive_highlight(word: &str) -> Highlight {
+    if word.eq_ignore_ascii_case(".define") {
+        Highlight::Function
+    } else if word.eq_ignore_ascii_case(".side_set") {
+        Highlight::Builtin
+    } else if [".program", ".wrap_target", ".wrap"]
+        .iter()
+        .any(|name| word.eq_ignore_ascii_case(name))
+    {
+        Highlight::Namespace
+    } else {
+        Highlight::Attribute
+    }
+}
+
 impl SyntaxProvider for Pio {
     fn highlights(&mut self, _: &str, src: &str) -> Vec<Token> {
         let file = File::parse(src);
@@ -44,7 +59,7 @@ impl SyntaxProvider for Pio {
                     range: t.span.clone(),
                     kind: match kind {
                         Kind::Instruction => Highlight::Keyword,
-                        Kind::Directive => Highlight::Attribute,
+                        Kind::Directive => directive_highlight(t.word),
                         Kind::Register => Highlight::Builtin,
                         Kind::Modifier => Highlight::Operator,
                         Kind::Label => Highlight::Label,

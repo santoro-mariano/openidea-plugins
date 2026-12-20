@@ -84,7 +84,7 @@ fn highlights_use_bytes_but_editor_positions_use_utf16() {
     let tokens = Pio.highlights("pio", src);
     for (word, kind) in [
         ("; 🦀", Highlight::Comment),
-        (".program", Highlight::Attribute),
+        (".program", Highlight::Namespace),
         ("JMP", Highlight::Keyword),
         ("loop", Highlight::Label),
         ("2", Highlight::Number),
@@ -199,4 +199,22 @@ fn conditional_jump_and_embedded_code() {
     let src = "% c-sdk {\njmp missing\n%}\n.program main\nnop";
     assert!(Pio.diagnostics(&doc(src)).is_empty());
     assert!(suggestions("% c-sdk {\nse").is_empty());
+}
+
+#[test]
+fn directives_use_distinct_theme_categories() {
+    for (directive, expected) in [
+        (".define", Highlight::Function),
+        (".side_set", Highlight::Builtin),
+        (".program", Highlight::Namespace),
+        (".wrap_target", Highlight::Namespace),
+        (".wrap", Highlight::Namespace),
+        (".origin", Highlight::Attribute),
+    ] {
+        for word in [directive.to_owned(), directive.to_ascii_uppercase()] {
+            let tokens = Pio.highlights("pio", &word);
+            assert_eq!(tokens[0].kind, expected, "{word}");
+            assert_eq!(tokens[0].range, 0..word.len());
+        }
+    }
 }
