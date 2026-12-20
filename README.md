@@ -166,7 +166,28 @@ Each plugin has its own folder under `plugins/`. The PIO analyzer in
 `crates/pio-parser/` works independently of the editor. The adapter converts
 its byte ranges to UTF-16 positions for OpenIDEA editor requests.
 
-## Prepare a release
+## Automatic GitHub releases
+
+After checks pass on a push to `main`, Release-plz prepares versions and
+changelogs for changed plugins. Shared panel code affects both panels.
+The parser and native helper receive tags, with their changes included
+in the corresponding plugin releases. The job signs and verifies the
+OpenIDEA packages before pushing signed version commits and tags together.
+Pull requests only run checks. Marketplace submissions are separate.
+
+The `release` environment allows only the `main` branch. It holds
+`OPENIDEA_PUBLISHER_KEY` for packages and `RELEASE_SIGNING_KEY` for Git
+and the Linux helper. Verify the helper from its release directory with
+
+```sh
+ssh-keygen -Y verify -f /path/to/tools/release-signers -I '41898282+github-actions[bot]@users.noreply.github.com' -n file -s openidea-board-helper-linux-x86_64.sig < openidea-board-helper-linux-x86_64
+```
+
+If publication stops after the tag push, run **Check and package** manually
+on `main` while the tagged commit is still current. The job skips published
+versions and resumes incomplete releases.
+
+## Preview a release locally
 
 Use [Release-plz 0.5.0](https://github.com/release-plz/release-plz/releases/tag/release-plz-v0.5.0)
 on your PATH or at `target/release-tools/release-plz`. Sign in to the GitHub
@@ -187,13 +208,8 @@ Neither target publishes to crates.io.
 
 Each plugin declares its own Cargo version. Opt new plugins into
 `release-plz.toml` and list shared crates in `changelog_include`.
-The parser gets a version tag so Release-plz knows which fixes to include
-in PIO Assembly. Only the plugin gets a changelog and a draft GitHub Release.
-
-For a real release, commit and push the reviewed changes first. Run
-Release-plz with Git tag signing enabled. Keep the release in draft until
-the publisher-signed OpenIDEA package is attached and verified.
-The local `make pio` package is unsigned.
+Local packages built with Make are unsigned. Push the source changes to
+`main` and let the workflow prepare the release metadata and signed assets.
 
 ## License
 

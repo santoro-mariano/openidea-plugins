@@ -15,3 +15,18 @@ name = "pio-analysis"
 release = true
 git_release_enable = false
 changelog_update = false
+
+[[package]]
+name = "rust-crate-manager"
+release = true
+
+[[package]]
+name = "electronics-toolkit"
+release = true
+changelog_include = ["openidea-board-helper"]
+
+[[package]]
+name = "openidea-board-helper"
+release = true
+git_release_enable = false
+changelog_update = false

@@ -1,5 +1,5 @@
 name: Check and package
-on: [push, pull_request]
+on: [push, pull_request, workflow_dispatch]
 permissions:
   contents: read
 
@@ -42,3 +42,60 @@ jobs:
             target/release/openidea-board-helper
             target/crates.oiplugin
           if-no-files-found: error
+
+  release:
+    needs: [pio, crate-manager]
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.repository == 'santoro-mariano/openidea-plugins'
+    runs-on: ubuntu-latest
+    environment: release
+    concurrency: publish-plugins
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned release tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 https://github.com/release-plz/release-plz/releases/download/release-plz-v0.5.0/release-plz-x86_64-unknown-linux-gnu.tar.gz -o release.tar.gz
+          curl -fsSL --retry 3 https://github.com/l0ng-ai/openidea/releases/download/v0.1.61/openidea-plugin-linux-x86_64.gz -o plugin.gz
+          echo 'bcd43702c5372010c6c172d2149e8252f09822ac07a74bf0808919aa04128003  release.tar.gz' | sha256sum -c -
+          echo 'f5a74bfc9567fe8c2e8ad18ea6fa9309ac7c0d4a3afbf198cc42b40aed7b18b7  plugin.gz' | sha256sum -c -
+          mkdir bin
+          tar xzf release.tar.gz -C bin release-plz
+          gzip -dc plugin.gz > bin/openidea-plugin
+          chmod +x bin/*
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - name: Plan versions and release notes
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rustup target add wasm32-wasip2
+          release-plz update
+          python3 tools/releases.py
+          echo "publish=$(jq '(.tags + .builds) | length > 0' target/publish/plan.json)" >> "$GITHUB_OUTPUT"
+      - name: Build and check versioned packages
+        if: steps.plan.outputs.publish == 'true'
+        run: make check pio panels
+      - name: Sign and verify packages
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          PUBLISHER_KEY: ${{ secrets.OPENIDEA_PUBLISHER_KEY }}
+        run: |
+          umask 077
+          printf '%s' "$PUBLISHER_KEY" > "$RUNNER_TEMP/publisher.key"
+          unset PUBLISHER_KEY
+          bash tools/sign-plugins.sh "$RUNNER_TEMP/publisher.key"
+      - name: Sign commits and tags and publish GitHub releases
+        if: steps.plan.outputs.publish == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          umask 077
+          printf '%s\n' "$SIGNING_KEY" > "$RUNNER_TEMP/signing.key"
+          unset SIGNING_KEY
+          bash tools/publish.sh "$RUNNER_TEMP/signing.key"
