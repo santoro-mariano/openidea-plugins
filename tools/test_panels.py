@@ -55,3 +55,13 @@ class PackageBrowser(unittest.TestCase):
             svg = (base/icon).read_text()
             self.assertNotIn("<rect", svg)
             self.assertIn('stroke="var(--fg, currentColor)"', svg)
+
+    def test_board_setup_leaves_chmod_optional(self):
+        import tomllib
+        base = ROOT / "plugins/electronics"
+        caps = tomllib.loads((base / "plugin.toml").read_text())["capabilities"]
+        self.assertIn("process:chmod", caps.get("optional", []))
+        self.assertIn("process:chmod", caps["reasons"])
+        html = (base / "web/index.html").read_text()
+        for name in ("installHelper", "permissions", "helperPath", "helperSetup"):
+            self.assertIn(f'id="{name}"', html)

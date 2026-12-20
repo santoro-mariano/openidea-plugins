@@ -12,9 +12,11 @@ activation = ["on-view:electronics"]
 
 [capabilities]
 required = ["project.read", "process:openidea-board-helper"]
+optional = ["process:chmod"]
 
 [capabilities.reasons]
-"project.read" = "Keeps each panel connected to its own project root."
+"process:chmod" = "Only for Install helper. Make the bundled Linux x86-64 helper executable in Board Console’s private directory. You can revoke this after setup."
+"project.read" = "Identify the project root and preview firmware files, sketches and PlatformIO environments when the helper cannot start."
 "process:openidea-board-helper" = "Runs the native Rust helper that monitors USB serial ports and uploads firmware using picotool, espflash, Arduino CLI, PlatformIO or dfu-util."
 
 [[contributes.views]]

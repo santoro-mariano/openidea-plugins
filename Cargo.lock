@@ -31,6 +31,10 @@ name = "electronics-toolkit"
 version = "0.1.0"
 dependencies = [
  "openidea-plugin",
+ "serde",
+ "serde_json",
+ "shlex",
+ "toml_edit",
 ]
 
 [[package]]
@@ -187,9 +191,7 @@ dependencies = [
  "nix",
  "serde",
  "serde_json",
- "shlex",
  "tempfile",
- "toml_edit",
 ]
 
 [[package]]

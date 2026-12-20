@@ -34,9 +34,11 @@ release-dry-run: check-versions
 .PHONY: panels electronics crates board-helper
 
 board-helper:
+	@test "$$(uname -sm)" = "Linux x86_64" || { echo "Board Console requires a Linux x86-64 build host"; exit 1; }
 	cargo build --locked --release -p openidea-board-helper
 
 electronics: board-helper
+electronics: export BOARD_HELPER_LINUX_X64 := $(CURDIR)/target/release/openidea-board-helper
 
 panels: electronics crates
 

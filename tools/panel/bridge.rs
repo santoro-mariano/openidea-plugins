@@ -5,10 +5,16 @@ use openidea_plugin::{
 
 #[derive(Default)]
 pub struct Panel {
+    allow_chmod: bool,
     worker: Option<(String, host::Child)>,
 }
 
 impl Plugin for Panel {
+    fn activate(&mut self, ctx: &openidea_plugin::Context) -> Result<(), Error> {
+        self.allow_chmod = ctx.has("process:chmod");
+        Ok(())
+    }
+
     fn run_command(
         &mut self,
         _: &str,
@@ -26,6 +32,29 @@ impl Panel {
         if self.worker.as_ref().is_some_and(|(key, _)| key != &root) {
             self.worker = None;
         }
+        match request {
+            r#"{"op":"permissions"}"# => {
+                host::open_permissions()?;
+                return Ok(format!(">{DONE}"));
+            }
+            r#"{"op":"installHelper"}"# => return self.install_helper(),
+            _ => (),
+        }
+        let prepared = if request == "poll" {
+            None
+        } else {
+            if request.len() > 8192 || request.contains(['\n', '\r']) {
+                return Err("Invalid request".into());
+            }
+            match runner::prepare(request, &project) {
+                Ok(msg) if msg.len() <= 8192 => Some(msg),
+                Ok(_) => return Err("Request too large".into()),
+                Err(e) => {
+                    let event = serde_json::json!({"error":e.to_string(), "done":true});
+                    return Ok(format!("?{event}"));
+                }
+            }
+        };
         if self.worker.is_none() {
             if request == "poll" {
                 return Ok(">".into());
@@ -37,10 +66,7 @@ impl Panel {
             self.worker = Some((root, child));
         }
         let (_, child) = self.worker.as_ref().unwrap();
-        if request != "poll" {
-            if request.len() > 8192 || request.contains(['\n', '\r']) {
-                return Err("Invalid request".into());
-            }
+        if let Some(request) = prepared {
             child.write(&format!("{request}\n"))?;
         }
         let chunk = child.poll(32768)?;
@@ -66,6 +92,12 @@ impl Views for Panel {
                 .exchange(&request, ctx)
                 .unwrap_or_else(|error| format!("!{error}"));
             host::post_view_message(view, &reply)?;
+            if request == r#"{"op":"scan"}"#
+                && reply.starts_with('!')
+                && let Some(preview) = project_preview(ctx)
+            {
+                host::post_view_message(view, &preview)?;
+            }
         }
         Ok(())
     }

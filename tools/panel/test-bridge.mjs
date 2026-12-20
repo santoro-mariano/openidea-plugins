@@ -81,3 +81,27 @@ test("Crates centers its first toolbar row on the OpenIDEA desktop corner action
   assert.equal(top + height / 2, 5 + 20 / 2);
   assert.match(toolbar, /align-content: flex-start/);
 });
+
+test("a rejected flash preserves partial serial output and keeps polling", () => {
+  let receive;
+  const timers = [], events = [], sent = [];
+  const ctx = {
+    openidea: {
+      onMessage(fn) { receive = fn; },
+      postMessage(text) { sent.push(text); },
+    },
+    setTimeout(fn) { timers.push(fn); },
+    report(event) { events.push(event); },
+  };
+  const src = readFileSync(new URL("bridge.js", import.meta.url), "utf8");
+  runInNewContext(src + '\nconnectPanel(report);', ctx);
+  receive('>{"connected":"/dev/ttyUSB0"}\n{"serial":"part');
+  runInNewContext('request("flash")', ctx);
+  receive('?{"error":"Invalid runner","done":true}');
+  assert.equal(events.at(-2).error, "Invalid runner");
+  assert.equal(events.at(-1).done, true);
+  timers.shift()();
+  assert.equal(sent.at(-1), "poll");
+  receive('>ial"}\n');
+  assert.equal(events.at(-1).serial, "partial");
+});

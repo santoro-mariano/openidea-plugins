@@ -72,6 +72,25 @@
       #flash {
         grid-column: 1/-1;
       }
+      #upload {
+        display: contents;
+      }
+      #helperSetup {
+        grid-column: 1/-1;
+        display: flex;
+        flex-direction: column;
+        align-items: flex-start;
+        gap: 8px;
+        padding: 6px 0;
+      }
+      #helperSetup p,
+      #helperSetup h2 {
+        margin: 0;
+      }
+      #helperPath {
+        width: 100%;
+        font-family: monospace;
+      }
       #flash {
         margin-top: 2px;
       }
@@ -217,14 +236,28 @@
         <small class="error" id="setup" hidden></small>
         <label for="target" id="targetLabel">Firmware</label>
         <select id="target" disabled></select>
-        <label for="board" id="boardLabel">Device</label>
-        <select id="board" disabled></select>
-        <label for="option" id="optionLabel" hidden></label>
-        <input id="option" hidden autocomplete="off" />
-        <button class="primary" id="flash" disabled>Flash firmware…</button>
-        <small id="hint"
-          >Select an upload tool or use the serial monitor independently.</small
-        >
+        <div id="upload">
+          <label for="board" id="boardLabel">Device</label>
+          <select id="board" disabled></select>
+          <label for="option" id="optionLabel" hidden></label>
+          <input id="option" hidden autocomplete="off" />
+          <button class="primary" id="flash" disabled>Flash firmware…</button>
+          <small id="hint"
+            >Select an upload tool or use the serial monitor independently.</small
+          >
+        </div>
+        <div id="helperSetup" aria-labelledby="helperTitle" hidden>
+          <h2 id="helperTitle">Set up Board Console</h2>
+          <p id="helperIntro">For Linux x86-64 project hosts, allow <code>process:chmod</code>
+            in Permissions, then install the bundled helper. You can revoke chmod afterward.</p>
+          <p id="helperApproval">Already installed? Use <strong>Choose executable…</strong>
+            under <code>process:openidea-board-helper</code>, then refresh.</p>
+          <input id="helperPath" readonly hidden aria-label="Installed helper path" />
+          <div class="row">
+            <button class="primary" id="installHelper">Install helper</button>
+            <button id="permissions">Permissions…</button>
+          </div>
+        </div>
       </aside>
       <section aria-label="Serial monitor">
         <pre id="console" tabindex="0">

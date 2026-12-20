@@ -70,23 +70,26 @@ function state() {
       : id === "dfu"
         ? /^[0-9]{1,3}$/.test(option) && Number(option) <= 255
         : true;
+  const setupRequired = $("helperSetup").hidden === false;
   $("provider").disabled = busy;
   $("target").disabled = busy || !profile?.targets.length;
   $("board").disabled = busy || !Object.keys(profile?.devices || {}).length;
   $("option").disabled = busy;
   $("flash").disabled =
     busy ||
+    setupRequired ||
     !profile ||
     !!profile.missing ||
     !valid ||
     !$("board").value ||
     !$("target").value;
-  $("connect").disabled = busy || !(connected || $("port").value);
+  $("connect").disabled = busy || setupRequired || !(connected || $("port").value);
   const action = connected ? "Disconnect" : "Connect";
   $("connect").title = action;
   $("connect").setAttribute("aria-label", action);
-  $("baud").disabled = $("port").disabled = busy || !!connected;
+  $("baud").disabled = $("port").disabled = busy || setupRequired || !!connected;
   $("refresh").disabled = busy;
+  $("installHelper").disabled = $("permissions").disabled = busy;
   $("send").disabled = busy || !connected;
   $("line").disabled = !connected;
   $("signal").classList.toggle("active", Boolean(connected));
@@ -107,9 +110,31 @@ function report(msg) {
   }
   if (msg.done) {
     busy = false;
-    $("status").textContent = "Ready";
+    $("status").textContent = $("helperSetup").hidden ? "Ready" : "Setup required";
+  }
+  if (
+    msg.error?.includes("openidea-board-helper") ||
+    msg.error?.startsWith("Helper stopped.") ||
+    msg.helperPath ||
+    msg.preview
+  ) {
+    connected = "";
+    $("port").value = "";
+    $("helperSetup").hidden = false;
+    $("upload").hidden = true;
+  }
+  if (msg.helperPath) {
+    $("helperIntro").hidden = $("installHelper").hidden = true;
+    $("helperTitle").textContent = "Approve the installed helper";
+    $("helperApproval").textContent =
+      "In Permissions, select Choose executable… under process:openidea-board-helper. Paste this path, approve it, then refresh.";
+    $("helperPath").value = msg.helperPath;
+    $("helperPath").hidden = false;
+    $("permissions").classList.toggle("primary", true);
   }
   if (msg.ports) {
+    $("helperSetup").hidden = true;
+    $("upload").hidden = false;
     options(
       $("port"),
       Object.entries(msg.ports).map(([path, id]) => [
@@ -118,7 +143,13 @@ function report(msg) {
       ]),
       Object.keys(msg.ports).length ? "Choose port" : "No serial port detected",
     );
-    profiles = msg.profiles;
+    options(
+      $("baud"),
+      msg.baud.map((b) => [String(b), b]),
+    );
+  }
+  if (msg.preview || msg.profiles) {
+    profiles = msg.preview || msg.profiles;
     options(
       $("provider"),
       Object.entries(profiles).map(([key, p]) => [
@@ -133,10 +164,6 @@ function report(msg) {
     if (!$("provider").value && matching.length === 1)
       $("provider").value = matching[0][0];
     configure();
-    options(
-      $("baud"),
-      msg.baud.map((b) => [String(b), b]),
-    );
   }
   if ("connected" in msg) {
     connected = msg.connected;
@@ -146,6 +173,9 @@ function report(msg) {
   if (msg.serial || msg.log) print(msg.serial || msg.log);
   state();
 }
+$("installHelper").onclick = () => request("installHelper");
+$("permissions").onclick = () => request("permissions");
+$("helperPath").onclick = () => $("helperPath").select();
 $("refresh").onclick = () => request("scan");
 $("clear").onclick = () => ($("console").textContent = "");
 for (const id of ["board", "port", "target"]) $(id).onchange = state;

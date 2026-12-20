@@ -21,6 +21,12 @@ function connectPanel(report) {
     return true;
   };
   openidea.onMessage((text) => {
+    if (text.startsWith("?")) {
+      const event = JSON.parse(text.slice(1));
+      report({ error: event.error });
+      if (event.done) finish();
+      return;
+    }
     if (!text.startsWith(">") && !text.startsWith("!")) return;
     if (text.startsWith("!")) {
       partial = "";

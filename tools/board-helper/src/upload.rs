@@ -5,7 +5,7 @@ use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -20,16 +20,11 @@ use std::{
     time::Instant,
 };
 
-#[derive(Debug, Copy, Clone, Deserialize, Serialize, PartialEq, Eq, Ord, PartialOrd)]
-#[serde(rename_all = "lowercase")]
-pub enum Provider {
-    Pico,
-    Esp,
-    Arduino,
-    Platformio,
-    Dfu,
-}
+#[path = "../../../plugins/electronics/src/catalog.rs"]
+mod catalog;
 use Provider::*;
+pub use catalog::Provider;
+use catalog::{PROVIDERS, environments, safe_component, valid_id};
 
 fn executable(name: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH")?)
@@ -42,24 +37,17 @@ fn executable(name: &str) -> Option<PathBuf> {
 }
 impl Provider {
     fn tool(self) -> &'static str {
-        match self {
-            Pico => "picotool",
-            Esp => "espflash",
-            Arduino => "arduino-cli",
-            Platformio if executable("pio").is_some() => "pio",
-            Platformio => "platformio",
-            Dfu => "dfu-util",
+        if self == Platformio && executable("pio").is_some() {
+            "pio"
+        } else {
+            self.default_tool()
         }
     }
     fn local(self, root: &Path) -> Vec<String> {
         if self == Platformio {
-            return fs::read_to_string(root.join("platformio.ini"))
-                .unwrap_or_default()
-                .lines()
-                .filter_map(|s| s.trim().strip_prefix("[env:")?.split_once(']').map(|p| p.0))
-                .filter(|name| valid_id(name))
-                .map(String::from)
-                .collect();
+            return environments(
+                &fs::read_to_string(root.join("platformio.ini")).unwrap_or_default(),
+            );
         }
         let mut choices = vec![];
         let mut dirs = vec![root.to_owned()];
@@ -68,28 +56,14 @@ impl Provider {
                 let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
                     continue;
                 };
-                if name.starts_with(['-', '.'])
-                    || name.contains(':')
-                    || name.chars().any(char::is_control)
-                    || path.is_symlink()
-                {
+                if !safe_component(name) || path.is_symlink() {
                     continue;
                 }
                 if path.is_dir() && dir == root {
                     dirs.push(path);
                     continue;
                 }
-                let ext = path
-                    .extension()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .to_lowercase();
-                if path.is_file()
-                    && matches!(
-                        (self, ext.as_str()),
-                        (Pico, "elf" | "uf2") | (Esp, "elf") | (Arduino, "ino") | (Dfu, "dfu")
-                    )
-                {
+                if path.is_file() && self.accepts(name) {
                     choices.push(
                         path.strip_prefix(root)
                             .unwrap()
@@ -103,14 +77,6 @@ impl Provider {
         choices
     }
 }
-fn valid_id(name: &str) -> bool {
-    !name.is_empty()
-        && !name.starts_with(['-', '.'])
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
-}
-
 fn run(tool: &str, args: &[String], timeout: u64) -> Result<String> {
     let path = executable(tool)
         .with_context(|| format!("Install {tool} on the project host and add it to PATH."))?;
@@ -223,33 +189,7 @@ pub fn profiles() -> Value {
         vec![]
     };
     let mut profiles = std::collections::BTreeMap::new();
-    for (provider, label, hint) in [
-        (
-            Pico,
-            "Pico / Pico 2",
-            "Connect in BOOTSEL mode, then refresh.",
-        ),
-        (
-            Esp,
-            "ESP32 family",
-            "Choose an ESP firmware ELF and a USB serial port.",
-        ),
-        (
-            Arduino,
-            "Arduino",
-            "Choose a sketch, serial port and installed board profile.",
-        ),
-        (
-            Platformio,
-            "PlatformIO",
-            "Select an environment from platformio.ini and a serial port.",
-        ),
-        (
-            Dfu,
-            "USB DFU",
-            "Enter DFU mode and specify the alternate setting for your .dfu image.",
-        ),
-    ] {
+    for (provider, label, hint) in PROVIDERS {
         let tool = provider.tool();
         let mut targets = if matches!(provider, Pico | Esp) {
             bins.clone()
@@ -265,49 +205,6 @@ pub fn profiles() -> Value {
     json!(profiles)
 }
 
-fn runner(path: &Path) -> Result<Vec<String>> {
-    let default = || args(&["load", "-v", "-x"]);
-    if !path.is_file() {
-        return Ok(default());
-    }
-    let config = fs::read_to_string(path)?.parse::<toml_edit::DocumentMut>()?;
-    let target = config
-        .get("build")
-        .and_then(|b| b.get("target"))
-        .and_then(|v| v.as_str());
-    let Some(value) = config
-        .get("target")
-        .and_then(|t| {
-            target
-                .and_then(|key| t.get(key))
-                .or_else(|| t.get(r#"cfg(all(target_arch = "arm", target_os = "none"))"#))
-        })
-        .and_then(|t| t.get("runner"))
-    else {
-        return Ok(default());
-    };
-    let cmd = if let Some(text) = value.as_str() {
-        shlex::split(text).context("Invalid runner")?
-    } else {
-        value
-            .as_array()
-            .context("Invalid runner")?
-            .iter()
-            .map(|v| v.as_str().map(str::to_owned))
-            .collect::<Option<Vec<_>>>()
-            .context("Invalid runner")?
-    };
-    ensure!(
-        cmd.starts_with(&args(&["picotool", "load"]))
-            && cmd[2..].iter().all(|s| matches!(
-                s.as_str(),
-                "-u" | "-v" | "-x" | "-t" | "elf" | "--update" | "--verify" | "--execute"
-            )),
-        "Expected a picotool load ELF runner in .cargo/config.toml"
-    );
-    Ok(cmd[1..].to_vec())
-}
-
 #[derive(Deserialize)]
 pub struct Upload {
     pub provider: Provider,
@@ -316,6 +213,8 @@ pub struct Upload {
     target: String,
     option: String,
     confirmed: bool,
+    #[serde(rename = "picoSettings")]
+    pico_settings: Option<catalog::PicoSettings>,
 }
 impl Upload {
     pub fn validate(&self, devices: &devices::Devices) -> Result<()> {
@@ -334,7 +233,24 @@ impl Upload {
                 let mut cmd = if image.to_lowercase().ends_with(".uf2") {
                     args(&["load", "-v", "-x"])
                 } else {
-                    runner(Path::new(".cargo/config.toml"))?
+                    let settings = self
+                        .pico_settings
+                        .as_ref()
+                        .context("Update Board Console before uploading Pico ELF firmware.")?;
+                    let mut flags = args(&["load"]);
+                    if settings.update {
+                        flags.push("-u".into());
+                    }
+                    if settings.verify {
+                        flags.push("-v".into());
+                    }
+                    if settings.execute {
+                        flags.push("-x".into());
+                    }
+                    if settings.elf {
+                        flags.extend(args(&["-t", "elf"]));
+                    }
+                    flags
                 };
                 cmd.extend(args(&[image, "--bus", bus, "--address", addr]));
                 cmd
@@ -420,6 +336,29 @@ impl Upload {
 mod tests {
     use super::*;
     #[test]
+    fn pico_settings_never_override_the_selected_device() {
+        let mut msg = json!({"provider":"pico","board":"2:3","identity":"one","confirmed":true,"option":"","target":"app.elf","picoSettings":{"verify":true,"execute":false,"elf":true,"update":true}});
+        let u: Upload = serde_json::from_value(msg.clone()).unwrap();
+        assert_eq!(
+            u.command("app.elf").unwrap(),
+            [
+                "load",
+                "-u",
+                "-v",
+                "-t",
+                "elf",
+                "app.elf",
+                "--bus",
+                "2",
+                "--address",
+                "3"
+            ]
+        );
+        msg["picoSettings"]["bus"] = json!(1);
+        assert!(serde_json::from_value::<Upload>(msg).is_err());
+    }
+
+    #[test]
     fn upload_guards_and_arguments() {
         let mut u = Upload {
             provider: Pico,
@@ -428,6 +367,7 @@ mod tests {
             option: String::new(),
             identity: "one".into(),
             confirmed: false,
+            pico_settings: None,
         };
         let mut ds = devices::Devices::from([(u.board.clone(), u.identity.clone())]);
         assert!(u.validate(&ds).is_err());
@@ -483,20 +423,9 @@ mod tests {
         );
     }
     #[test]
-    fn runner_allowlist() {
-        let dir = crate::linux::fixture();
-        let path = dir.path().join("config.toml");
-        for (cmd, ok) in [
-            ("picotool load -t elf -x", true),
-            ("picotool load --bus 2", false),
-            ("other load", false),
-        ] {
-            fs::write(
-                &path,
-                format!("[build]\ntarget='arm'\n[target.arm]\nrunner='{cmd}'"),
-            )
-            .unwrap();
-            assert_eq!(runner(&path).is_ok(), ok);
-        }
+    fn missing_pico_settings_fail_closed_for_elf() {
+        let u: Upload = serde_json::from_value(json!({"provider":"pico","board":"2:3","identity":"one","confirmed":true,"option":"","target":"app.elf"})).unwrap();
+        assert!(u.command("app.elf").is_err());
+        assert!(u.command("app.uf2").is_ok());
     }
 }
