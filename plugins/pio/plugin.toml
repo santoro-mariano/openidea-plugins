@@ -3,6 +3,7 @@ name = "PIO Assembly"
 version = "0.1.0"
 description = "Syntax highlighting, completions, hover help, definitions and diagnostics for Raspberry Pi PIO assembly."
 authors = ["Mariano Santoro"]
+license = "MIT"
 categories = ["languages"]
 icon = "icons/pulse.svg"
 engines.openidea = "^1.24"

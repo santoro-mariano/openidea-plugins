@@ -40,3 +40,7 @@ Settings → Plugins. After editing, run `make pio` and refresh again.
 Each plugin has its own folder under `plugins/`. The PIO analyzer in
 `crates/pio-parser/` works independently of the editor. The adapter converts
 its byte ranges to UTF-16 positions for OpenIDEA editor requests.
+
+## License
+
+[MIT](LICENSE)
