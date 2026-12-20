@@ -71,14 +71,24 @@ pub fn search(search: Search) -> Outcome<Value> {
                 .map(|(_, value)| value.into_owned())
         })
         .filter(|value| !value.is_empty() && Some(value) != cursor.as_ref());
-    let mut candidates = list(&data, "crates")?.iter().collect::<Vec<_>>();
+    let mut candidates = list(&data, "crates")?
+        .iter()
+        .filter(|c| c["yanked"] != true && c["num_versions"] != 0)
+        .filter_map(|c| {
+            let version = [&c["max_stable_version"], &c["max_version"]]
+                .into_iter()
+                .filter_map(Value::as_str)
+                .find(|v| Version::parse(v).is_ok())?;
+            Some((c, version))
+        })
+        .collect::<Vec<_>>();
     for category in categories {
         if candidates.is_empty() {
             break;
         }
         let mut params = form_urlencoded::Serializer::new(String::from("?per_page=25"));
         params.append_pair("category", category);
-        for c in &candidates {
+        for (c, _) in &candidates {
             params.append_pair("ids[]", c["id"].as_str().ok_or("Missing crate name")?);
         }
         let page = api(&params.finish())?;
@@ -86,16 +96,12 @@ pub fn search(search: Search) -> Outcome<Value> {
             .iter()
             .filter_map(|c| c["id"].as_str())
             .collect::<BTreeSet<_>>();
-        candidates.retain(|c| c["id"].as_str().is_some_and(|id| matches.contains(id)));
+        candidates.retain(|(c, _)| c["id"].as_str().is_some_and(|id| matches.contains(id)));
     }
     let results = candidates
         .into_iter()
-        .map(|c| {
-            let stable = &c["max_stable_version"];
-            json!({
-                "name": c["id"], "description": c["description"],
-                "version": if stable.is_null() { &c["max_version"] } else { stable }
-            })
+        .map(|(c, version)| {
+            json!({"name": c["id"], "description": c["description"], "version": version})
         })
         .collect::<Vec<_>>();
     Ok(json!({"results":results,"nextCursor":next_cursor}))

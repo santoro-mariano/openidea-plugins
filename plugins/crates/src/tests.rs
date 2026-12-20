@@ -649,6 +649,36 @@ fn details_expose_category_slugs() {
 }
 
 #[test]
+fn search_only_returns_crates_with_usable_versions() {
+    let h = fixture();
+    h.on_fetch(|_| {
+        let body = json!({"crates":[
+            {"id":"pavia-contract-derive","yanked":true,"max_version":"0.0.0","max_stable_version":null},
+            {"id":"empty","num_versions":0,"max_version":"0.0.0"},
+            {"id":"missing","max_version":null},
+            {"id":"invalid","max_version":"unknown"},
+            {"id":"zero","yanked":false,"max_version":"0.0.0"},
+            {"id":"preview","max_stable_version":null,"max_version":"1.0.0-rc.1"},
+            {"id":"stable","max_stable_version":"1.2.3","max_version":"2.0.0-beta.1"}
+        ]});
+        Ok(HttpResponse {
+            status: 200,
+            body: body.to_string().into_bytes(),
+            ..Default::default()
+        })
+    });
+    let response = call(&h, &mut Panel::default(), json!({"op":"search","query":""})).unwrap();
+    assert_eq!(
+        response["results"],
+        json!([
+            {"name":"zero","version":"0.0.0","description":null},
+            {"name":"preview","version":"1.0.0-rc.1","description":null},
+            {"name":"stable","version":"1.2.3","description":null}
+        ])
+    );
+}
+
+#[test]
 fn combined_registry_search_intersects_each_category_with_previous_matches() {
     let h = fixture();
     h.on_fetch(|req| {
@@ -664,7 +694,7 @@ fn combined_registry_search_intersects_each_category_with_previous_matches() {
         };
         let crates = ids
             .iter()
-            .map(|id| json!({"id":id,"max_version":"1"}))
+            .map(|id| json!({"id":id,"max_version":"1.0.0"}))
             .collect::<Vec<_>>();
         Ok(HttpResponse {
             status: 200,
@@ -675,7 +705,7 @@ fn combined_registry_search_intersects_each_category_with_previous_matches() {
     let response = call(&h,&mut Panel::default(),json!({"op":"search","query":"embassy time","keywords":["async","c++"],"categories":["embedded","no-std","hardware-support"]})).unwrap();
     assert_eq!(
         response["results"],
-        json!([{"name":"c","description":null,"version":"1"}])
+        json!([{"name":"c","description":null,"version":"1.0.0"}])
     );
 }
 
@@ -687,7 +717,7 @@ fn search_cursor_keeps_filters_and_ignores_other_next_page_parameters() {
             "https://crates.io/api/v1/crates?per_page=25&q=moon&keyword=cli&category=embedded" =>
                 json!({"crates":[{"id":"moon"}],"meta":{"next_page":"?q=other&seek=abc%2B123%3D&per_page=100"}}),
             "https://crates.io/api/v1/crates?per_page=25&q=moon&keyword=cli&category=embedded&seek=abc%2B123%3D" =>
-                json!({"crates":[{"id":"moon2"}],"meta":{"next_page":null}}),
+                json!({"crates":[{"id":"moon2","max_version":"1.0.0"}],"meta":{"next_page":null}}),
             other => panic!("unexpected URL {other}"),
         };
         Ok(HttpResponse {status:200,body:body.to_string().into_bytes(),..Default::default()})
@@ -696,6 +726,7 @@ fn search_cursor_keeps_filters_and_ignores_other_next_page_parameters() {
     let mut msg =
         json!({"op":"search","query":"moon","keywords":["cli"],"categories":["embedded"]});
     let first = call(&h, &mut panel, msg.clone()).unwrap();
+    assert_eq!(first["results"], json!([]));
     assert_eq!(first["nextCursor"], "abc+123=");
     msg["cursor"] = first["nextCursor"].clone();
     let last = call(&h, &mut panel, msg).unwrap();
