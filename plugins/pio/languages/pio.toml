@@ -1,0 +1,5 @@
+id = "pio"
+name = "PIO Assembly"
+extensions = ["pio"]
+line-comment = ";"
+indent = { tab-size = 4, insert-spaces = true }

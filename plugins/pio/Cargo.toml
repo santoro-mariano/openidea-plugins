@@ -1,0 +1,12 @@
+[package]
+name = "pio-assembly"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+pio-analysis = { path = "../../crates/pio-parser" }
+openidea-plugin = { git = "https://github.com/l0ng-ai/openidea", tag = "v0.1.61" }

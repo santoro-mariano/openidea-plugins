@@ -1,0 +1,16 @@
+id = "santoro-mariano.pio"
+name = "PIO Assembly"
+version = "0.1.0"
+description = "Syntax highlighting, completions, hover help, definitions and diagnostics for Raspberry Pi PIO assembly."
+authors = ["Mariano Santoro"]
+categories = ["languages"]
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-language:pio"]
+
+[[contributes.languages]]
+path = "languages/pio.toml"
+
+[[contributes.providers]]
+kinds = ["completion", "definition", "hover", "diagnostics"]
+languages = ["pio"]
