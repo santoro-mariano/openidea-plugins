@@ -185,6 +185,14 @@ test("shared updates offer a shortcut only when the installed version is selecta
   assert.ok(!canEditInstalled(ref, "2.0.0", []));
   assert.ok(!canEditInstalled(dep, "2.0.0", versions));
 });
+test("downloads sit between the crate name and the Declared or Installed pill", () => {
+  const html = readFileSync(new URL("../../plugins/crates/web/index.html", import.meta.url), "utf8");
+  const headerIds = [...html.matchAll(/id="([^"]+)"/g)].map((match) => match[1]);
+  const start = headerIds.indexOf("name");
+  assert.deepEqual(headerIds.slice(start, start + 4), [
+    "name", "downloadLine", "downloadCount", "installed",
+  ]);
+});
 test("the installed version and license are adjacent without a status dot", () => {
   const web = new URL("../../plugins/crates/web/", import.meta.url);
   assert.match(
