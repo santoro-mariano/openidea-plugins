@@ -1,1 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24"><rect width="24" height="24" rx="6" fill="#b54d2d"/><path d="M5 8l7-4 7 4v8l-7 4-7-4z M5 8l7 4 7-4 M12 12v8" fill="none" stroke="#fff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="metal" x1=".8" y1="0" x2=".15" y2="1">
+      <stop stop-color="#353948"/>
+      <stop offset=".52" stop-color="#1b1e28"/>
+      <stop offset="1" stop-color="#12151d"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="98" height="98" rx="24" fill="#515467"/>
+  <rect x="2" y="2" width="96" height="96" rx="23" fill="url(#metal)"/>
+  <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#f5f6ff" stroke-width="6.5" d="M50 18 79 34V66L50 82 21 66V34Z M21 34 50 50 79 34 M50 50V82"/>
+  <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#ff8752" stroke-width="6" d="M36 26 65 42V54"/>
+</svg>

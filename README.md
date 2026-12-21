@@ -29,6 +29,8 @@ It runs locally without network, process, or file system permissions.
 
 ## Development builds
 
+For a new plugin, start with the [Graphite Marketplace icon guide and SVG template](branding/README.md).
+
 Build all three tool windows with `make panels`. Link the desired folder with
 `openidea-plugin link plugins/electronics`, `openidea-plugin link plugins/crates`, or
 `openidea-plugin link plugins/profiler`,

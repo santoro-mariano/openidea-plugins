@@ -1,8 +1,26 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
-  <rect width="24" height="24" rx="6" fill="#087f79"/>
-  <path transform="translate(2 2)" fill="none" stroke="#fff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"
-    d="M6 4h8q2 0 2 2v8q0 2-2 2H6q-2 0-2-2V6q0-2 2-2Z
-       M7.5 7.5h5v5h-5Z
-       M7 1.5V4 M10 1.5V4 M13 1.5V4 M7 16v2.5 M10 16v2.5 M13 16v2.5
-       M1.5 7H4 M1.5 10H4 M1.5 13H4 M16 7h2.5 M16 10h2.5 M16 13h2.5"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 100 100">
+  <defs>
+    <linearGradient id="metal" x1=".8" y1="0" x2=".15" y2="1">
+      <stop stop-color="#353948"/>
+      <stop offset=".52" stop-color="#1b1e28"/>
+      <stop offset="1" stop-color="#12151d"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="98" height="98" rx="24" fill="#515467"/>
+  <rect x="2" y="2" width="96" height="96" rx="23" fill="url(#metal)"/>
+  <g transform="rotate(0 50 50)">
+    <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#f5f6ff" stroke-width="5" d="M36 17V27M50 17V27M64 17V27"/>
+  </g>
+  <g transform="rotate(90 50 50)">
+    <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#f5f6ff" stroke-width="5" d="M36 17V27M50 17V27M64 17V27"/>
+  </g>
+  <g transform="rotate(180 50 50)">
+    <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#f5f6ff" stroke-width="5" d="M36 17V27M50 17V27M64 17V27"/>
+  </g>
+  <g transform="rotate(270 50 50)">
+    <path stroke-linejoin="round" stroke-linecap="round" fill="none" stroke="#f5f6ff" stroke-width="5" d="M36 17V27M50 17V27M64 17V27"/>
+  </g>
+  <rect x="24" y="24" width="52" height="52" rx="9" fill="#f5f6ff"/>
+  <rect x="30" y="30" width="40" height="40" rx="4" fill="#232633"/>
+  <rect x="40" y="40" width="20" height="20" rx="4" fill="#ff8752"/>
 </svg>

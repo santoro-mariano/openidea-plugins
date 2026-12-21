@@ -5,6 +5,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Panels(unittest.TestCase):
+    def test_marketplace_icons_share_graphite_palette(self):
+        import tomllib
+        import xml.etree.ElementTree as ET
+
+        def shapes(elements):
+            return tuple(ET.canonicalize(ET.tostring(el), strip_text=True) for el in elements)
+
+        template = ET.parse(ROOT / "branding" / "icon.svg").getroot()
+        background = shapes(template[:3])
+        symbols = {shapes(template[3:]): "template"}
+        manifests = sorted((ROOT / "plugins").glob("*/plugin.toml"))
+        self.assertTrue(manifests)
+        for file in manifests:
+            with self.subTest(plugin=file.parent.name):
+                manifest = tomllib.loads(file.read_text(encoding="utf-8"))
+                svg = ET.parse(file.parent / manifest["icon"]).getroot()
+                self.assertEqual(svg.tag, template.tag)
+                self.assertEqual(svg.attrib, template.attrib)
+                self.assertEqual(shapes(svg[:3]), background)
+                colors = {
+                    el.get(key) for shape in svg[3:] for el in shape.iter()
+                    for key in ("stroke", "fill") if key in el.attrib
+                }
+                self.assertTrue({"#ff8752", "#f5f6ff"} <= colors)
+                self.assertFalse(colors - {"none", "#232633", "#ff8752", "#f5f6ff"})
+                symbol = shapes(svg[3:])
+                self.assertNotIn(symbol, symbols, f"Symbol already used by {symbols.get(symbol)}")
+                symbols[symbol] = file.parent.name
+
     def test_profiler_uses_primary_right_dock(self):
         import tomllib
         base = ROOT / "plugins/profiler"
@@ -52,8 +81,8 @@ class PackageBrowser(unittest.TestCase):
         panel = (base / view["web"]).read_text()
         self.assertIn("<title>Board Console</title>", panel)
         self.assertIn("<strong>Board Console</strong", panel)
-        for icon in [view["icon"], manifest["icon"]]:
-            self.assertIn("M7 1.5V4", (base / icon).read_text())
+        self.assertIn("M7 1.5V4", (base / view["icon"]).read_text())
+        self.assertEqual((base / manifest["icon"]).read_text().count("M36 17V27M50 17V27M64 17V27"), 4)
 
     def test_sidebar_icons(self):
         import tomllib
