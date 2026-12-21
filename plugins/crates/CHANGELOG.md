@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.4](https://github.com/santoro-mariano/openidea-plugins/compare/rust-crate-manager-v0.1.3...rust-crate-manager-v0.1.4) - 2026-12-21
+
 ### Dependency review
 
 - See the installed version alongside the workspace requirement, even outside a release cooldown.
