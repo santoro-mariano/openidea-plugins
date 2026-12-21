@@ -48,11 +48,14 @@ crates: package = rust-crate-manager
 crates: panel_assets = settings.schema.json web/cargo.png web/git.png NOTICE
 
 profiler: package = rust-profiler
-profiler: export PROFILER_LINUX_X64 := $(CURDIR)/target/release/openidea-rust-profiler
 .PHONY: profiler profiler-helper
+ifeq ($(PROFILER_UNIVERSAL),1)
+profiler: export PROFILER_HELPERS := $(CURDIR)/target/profiler-helpers
+else
+profiler: export PROFILER_HELPERS := $(CURDIR)/target/release
 profiler: profiler-helper
+endif
 profiler-helper:
-	@test "$$(uname -sm)" = "Linux x86_64" || { echo "Rust Profiler requires Linux x86-64"; exit 1; }
 	cargo build --locked --release -p rust-profiler --bin openidea-rust-profiler
 
 electronics crates profiler: check-versions

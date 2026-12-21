@@ -99,12 +99,94 @@ function render() {
   }
 }
 
+let setup = {}, started = null;
+function setupStep() {
+  const id = $("platform").value;
+  const path = setup.installed?.[id];
+  const unix = id !== "windows-x64";
+  const needsGrant = id && unix && !setup.chmod && !path;
+  $("step").textContent = path
+    ? "2 of 2 · Helper installed"
+    : "1 of 2 · Install the helper";
+  $("instructions").textContent = path
+    ? "Copy the path. In Permissions, enable process:openidea-rust-profiler, click Choose executable… and paste the path. " +
+      (unix && setup.chmod ? "Revoke process:chmod. " : "") +
+      "Return here and check the connection."
+    : needsGrant
+      ? "Allow process:chmod in Permissions, then return here to install the helper."
+      : "Install the bundled helper on the machine that runs Cargo. OpenIDEA will ask for confirmation.";
+  if (!id)
+    $("instructions").textContent = "Choose the operating system and processor of the machine running Cargo.";
+  $("permissions").hidden = !id;
+  $("install").hidden = Boolean(path);
+  $("install").disabled = !id || Boolean(needsGrant);
+  $("location").hidden = !path;
+  $("path").value = path || "";
+  $("copyPath").textContent = "Copy path";
+  $("verify").hidden = !path;
+  $("permissions").textContent = needsGrant ? "Allow chmod in Permissions" : "Open Permissions";
+  $("reason").hidden = !setup.setup || pending === "setup";
+  $("cause").textContent = setup.setup || "";
+}
+function showSetup(msg) {
+  $("setup").hidden = false;
+  $("upgrade").hidden = $("build").hidden = true;
+  const picker = $("platform");
+  if (msg.helperPath) {
+    setup.installed = { ...setup.installed, [msg.platform]: msg.helperPath };
+    setup.setup = "";
+    picker.value = msg.platform;
+  } else {
+    setup = msg;
+    const previous = picker.value;
+    picker.replaceChildren();
+    if (msg.platforms.length > 1) picker.add(new Option("Choose host…", ""));
+    for (const [id, label] of msg.platforms) picker.add(new Option(label, id));
+    $("hostLabel").hidden = msg.platforms.length === 1;
+    const ids = msg.platforms.map(([id]) => id);
+    const installed = ids.filter((id) => msg.installed?.[id]);
+    picker.value = ids.includes(previous) ? previous
+      : installed.length === 1 ? installed[0]
+      : ids.length === 1 ? ids[0] : "";
+  }
+  setupStep();
+  lastStatus = $("verify").hidden ? "Setup required" : "Waiting for approval";
+}
+
+function updateTime() {
+  if (started === null) return;
+  const seconds = Math.floor((Date.now() - started) / 1000);
+  $("buildTime").textContent =
+    Math.floor(seconds / 60) + ":" + String(seconds % 60).padStart(2, "0");
+}
+function appendBuild(line) {
+  const log = $("output");
+  if (started === null) {
+    started = Date.now();
+    $("build").hidden = false;
+    $("buildTarget").textContent = $("target").value;
+    $("phase").textContent = "Building release";
+    log.textContent = "";
+  }
+  const follow = log.scrollHeight - log.clientHeight - log.scrollTop < 24;
+  log.textContent = (log.textContent + line + "\n").slice(-65536);
+  if (follow) log.scrollTop = log.scrollHeight;
+}
 function controls() {
+  updateTime();
+  if (!busy) started = null;
+  const graph = $("setup").hidden && $("build").hidden;
+  $("charts").hidden = $("freeze").hidden = $("range").hidden = !graph;
+  $("elapsed").hidden = $("sampleRate").hidden = !graph;
+  $("verify").disabled = $("updateHelper").disabled = busy;
   $("start").disabled = busy || !$("setup").hidden || !$("target").value;
   $("start").hidden = busy && pending === "profile";
   $("stop").hidden = !$("start").hidden;
   $("target").disabled = busy || !$("setup").hidden;
-  $("refresh").disabled = $("install").disabled = $("permissions").disabled = busy;
+  $("platform").disabled = busy;
+  $("refresh").disabled = $("permissions").disabled = busy;
+  const platform = $("platform").value;
+  $("install").disabled = busy || !platform || (platform !== "windows-x64" && !setup.chmod);
   $("status").textContent = lastStatus;
 }
 function request(action) {
@@ -131,16 +213,29 @@ function freeze(rows) {
 }
 function eventReceived(e) {
   if (e.targets) {
+    if (!e.buildLog && !$("setup").hidden && !$("verify").hidden) {
+      lastStatus = "Previous helper still selected";
+      setupStep();
+      $("instructions").textContent = "OpenIDEA is still using the previous helper. " +
+        $("instructions").textContent;
+      return;
+    }
     const previous = $("target").value;
     $("target").replaceChildren();
     for (const t of e.targets) $("target").add(new Option(t, t));
     if (e.targets.includes(previous)) $("target").value = previous;
     $("setup").hidden = true;
+    $("upgrade").hidden = Boolean(e.buildLog);
+    $("build").hidden = true;
     lastStatus = e.targets.length
       ? "Ready"
       : "No binary targets in this Cargo project";
   }
+  if (typeof e.build === "string") appendBuild(e.build);
   if (e.pid) {
+    started = null;
+    $("build").hidden = true;
+    $("charts").hidden = false;
     historyData = historyBuffer();
     cursor = null;
     freeze(null);
@@ -152,8 +247,12 @@ function eventReceived(e) {
   }
   if (e.exit != null)
     lastStatus = e.exit < 0 ? "Terminated" : "Exited · code " + e.exit;
-  if (e.stopped) lastStatus = "Stopped";
+  if (e.stopped) {
+    lastStatus = "Stopped";
+    $("phase").textContent = "Build stopped";
+  }
   if (e.error) {
+    if (started !== null) $("phase").textContent = "Build failed";
     lastStatus = "Error";
     $("error").textContent = e.error;
     $("error").hidden = false;
@@ -164,15 +263,7 @@ function receive(text) {
   try {
     const msg = JSON.parse(text);
     if (msg.setup || msg.helperPath) {
-      $("setup").hidden = false;
-      lastStatus = "Setup required";
-      if (msg.helperPath) {
-        $("instructions").textContent =
-          "Approve this path under process:openidea-rust-profiler in Permissions, revoke chmod, then refresh.";
-        $("path").hidden = false;
-        $("path").value = msg.helperPath;
-        $("install").hidden = true;
-      } else $("setup").title = msg.setup;
+      showSetup(msg);
       busy = false;
     } else if (msg.cancelled) {
       lastStatus = "Cancelled";
@@ -213,7 +304,20 @@ $("stop").onclick = () => {
   openidea.postMessage("stop");
 };
 $("permissions").onclick = () => request("permissions");
-$("install").onclick = () => request("install");
+$("platform").onchange = setupStep;
+$("verify").onclick = () => request("list");
+$("updateHelper").onclick = () => request("setup");
+$("copyPath").onclick = () => {
+  $("path").select();
+  try {
+    if (document.execCommand?.("copy")) {
+      $("copyPath").textContent = "Copied";
+      return;
+    }
+  } catch {}
+  $("copyPath").textContent = "Selected · press Ctrl/Cmd+C";
+};
+$("install").onclick = () => request("install " + $("platform").value);
 $("path").onclick = () => $("path").select();
 $("freeze").onclick = () =>
   freeze(frozen ? null : historyData.window(Number($("range").value)));

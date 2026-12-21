@@ -26,6 +26,7 @@ test("the panel handles split samples, stopping and a completed session", () => 
         value: "",
         hidden: false,
         addEventListener() {},
+        select() { this.selected = true; },
         setAttribute() {},
         replaceChildren() {},
         add(option) {
@@ -63,12 +64,55 @@ test("the panel handles split samples, stopping and a completed session", () => 
     runInNewContext(readFileSync(new URL(file, base), "utf8"), ctx);
   assert.equal(sent.at(-1), "list");
   el("target").value = "Loading targets…";
-  receive(JSON.stringify({ setup: "Permission required" }));
+  receive(JSON.stringify({ setup: "Permission required", platforms: [["linux-x64", "Linux"], ["windows-x64", "Windows"]] }));
   assert.equal(el("start").disabled, true);
-  el("refresh").onclick();
+  assert.equal(el("platform").value, "");
+  assert.equal(el("install").disabled, true);
+  const platforms = [
+    ["linux-x64", "Linux"], ["macos-arm64", "Apple Silicon"],
+    ["macos-x64", "Intel"], ["windows-x64", "Windows"],
+  ];
+  for (const [id] of platforms) {
+    el("platform").value = "";
+    receive(JSON.stringify({
+      setup: "Permission required", platforms, installed: { [id]: "path-" + id },
+    }));
+    assert.equal(el("platform").value, id);
+    assert.equal(el("path").value, "path-" + id);
+    assert.equal(el("install").hidden, true);
+    assert.equal(el("verify").hidden, false);
+  }
+  el("platform").value = "";
+  receive(JSON.stringify({ setup: "Permission required", platforms,
+    installed: { "macos-arm64": "one", "macos-x64": "two" }, chmod: true }));
+  assert.equal(el("platform").value, "");
+  assert.equal(el("install").disabled, true);
+  el("platform").value = "windows-x64";
+  el("platform").onchange();
+  assert.doesNotMatch(el("instructions").textContent, /chmod/);
+  el("install").onclick();
+  assert.equal(sent.at(-1), "install windows-x64");
+  receive(JSON.stringify({ helperPath: "C:/helper.exe", platform: "windows-x64" }));
+  assert.doesNotMatch(el("instructions").textContent, /chmod/);
+  assert.match(el("instructions").textContent, /Choose executable/);
+  assert.equal(el("charts").hidden, true);
+  el("copyPath").onclick();
+  assert.equal(el("path").selected, true);
+  el("verify").onclick();
+  assert.equal(sent.at(-1), "list");
   receive(JSON.stringify({ out: '{"targets":["demo:demo"]}\n', done: true }));
+  assert.equal(el("setup").hidden, false);
+  assert.match(el("instructions").textContent, /previous helper/);
+  el("verify").onclick();
+  receive(JSON.stringify({ out: '{"buildLog":true,"targets":["demo:demo"]}\n', done: true }));
+  assert.equal(el("setup").hidden, true);
+  assert.equal(el("upgrade").hidden, true);
   el("start").onclick();
   assert.equal(sent.at(-1), "profile demo:demo");
+  receive(JSON.stringify({ out: '{"build":"Compiling demo <test>"}\n' }));
+  assert.equal(el("build").hidden, false);
+  assert.match(el("output").textContent, /Compiling demo <test>/);
+  assert.match(el("buildTime").textContent, /0:00/);
   receive(JSON.stringify({ out: '{"pid":123}\n{"sam' }));
   receive(
     JSON.stringify({
@@ -76,12 +120,19 @@ test("the panel handles split samples, stopping and a completed session", () => 
     }),
   );
   assert.match(el("rss").textContent, /2.0 MiB/);
+  assert.equal(el("build").hidden, true);
+  assert.equal(el("charts").hidden, false);
   assert.match(el("cpu").textContent, /25/);
   assert.equal(el("threads").textContent, "3");
   el("stop").onclick();
   assert.equal(sent.at(-1), "stop");
   receive(JSON.stringify({ out: '{"stopped":true}\n', done: true }));
   assert.equal(el("start").disabled, false);
+  el("start").onclick();
+  receive(JSON.stringify({ out: '{"build":"error: example fallback"}\n{"error":"Cargo failed"}\n', done:true }));
+  assert.equal(el("build").hidden, false);
+  assert.match(el("output").textContent, /error: example fallback/);
+  assert.equal(el("error").hidden, false);
   assert.match(el("rss").textContent, /2.0 MiB/);
 });
 

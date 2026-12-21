@@ -303,6 +303,7 @@ dependencies = [
  "openidea-plugin",
  "serde_json",
  "tempfile",
+ "windows-sys",
 ]
 
 [[package]]

@@ -33,11 +33,47 @@ mod tests {
         assert!(panel.worker.is_none());
     }
     #[test]
+    fn windows_setup_verifies_exe_without_chmod() {
+        let host = MockHost::install().with_capabilities(&["project.read"]);
+        host.set_project_root(Some("/first"));
+        let mut panel = Panel::default();
+        assert!(
+            panel
+                .exchange("install ../windows-x64", &host.invocation())
+                .is_err()
+        );
+        host.answer_next_prompt(Some(&[]));
+        let reply = panel
+            .exchange("install windows-x64", &host.invocation())
+            .unwrap();
+        let msg: Value = serde_json::from_str(&reply).unwrap();
+        let path = msg["helperPath"].as_str().unwrap();
+        assert!(path.ends_with("openidea-rust-profiler.exe"));
+        assert_eq!(host::fs::read_bytes(path).unwrap(), b"windows-x64");
+        let setup: Value = serde_json::from_str(
+            &Panel::default()
+                .exchange("setup", &host.invocation())
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(setup["installed"]["windows-x64"], path);
+        host::fs::write_bytes(path, b"wrong binary").unwrap();
+        let setup: Value =
+            serde_json::from_str(&panel.exchange("setup", &host.invocation()).unwrap()).unwrap();
+        assert!(setup["installed"]["windows-x64"].is_null());
+        assert!(host.process_runs().is_empty());
+    }
+
+    #[test]
     fn setup_requires_grant_and_confirmation() {
         let host = MockHost::install().with_capabilities(&["project.read", "process:chmod"]);
         host.set_project_root(Some("/first"));
         let mut panel = Panel::default();
-        assert!(panel.exchange("install", &host.invocation()).is_err());
+        assert!(
+            panel
+                .exchange("install linux-x64", &host.invocation())
+                .is_err()
+        );
         panel
             .activate(&openidea_plugin::Context {
                 capabilities: vec!["process:chmod".into()],
@@ -45,20 +81,64 @@ mod tests {
             })
             .unwrap();
         host.answer_next_prompt(None);
-        panel.exchange("install", &host.invocation()).unwrap();
+        panel
+            .exchange("install linux-x64", &host.invocation())
+            .unwrap();
         assert!(host.process_runs().is_empty());
         host.answer_next_prompt(Some(&[]));
         host.on_process("chmod", |args, _| {
-            assert_eq!(&args[..2], ["700", "--"]);
-            assert!(args[2].ends_with(HELPER));
+            assert_eq!(&args[..2], ["--", "700"]);
+            assert!(args.last().unwrap().ends_with(HELPER));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let dir =
+                    tempfile::tempdir_in(concat!(env!("CARGO_MANIFEST_DIR"), "/../../target"))
+                        .unwrap();
+                let file = dir.path().join("helper");
+                std::fs::write(&file, b"fixture").unwrap();
+                let status = std::process::Command::new("chmod")
+                    .env("POSIXLY_CORRECT", "1")
+                    .args(&args[..args.len() - 1])
+                    .arg(&file)
+                    .current_dir(dir.path())
+                    .status()
+                    .unwrap();
+                assert!(status.success());
+                assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+            }
             Ok(ProcessOutput {
                 status: Some(0),
                 stdout: String::new(),
                 stderr: String::new(),
             })
         });
-        let reply = panel.exchange("install", &host.invocation()).unwrap();
+        let reply = panel
+            .exchange("install linux-x64", &host.invocation())
+            .unwrap();
         assert!(reply.contains("helperPath"));
+        for platform in ["macos-arm64", "macos-x64"] {
+            host.answer_next_prompt(Some(&[]));
+            let reply = panel
+                .exchange(&format!("install {platform}"), &host.invocation())
+                .unwrap();
+            let msg: Value = serde_json::from_str(&reply).unwrap();
+            assert_eq!(
+                host::fs::read_bytes(msg["helperPath"].as_str().unwrap()).unwrap(),
+                platform.as_bytes()
+            );
+        }
+        let setup: Value = serde_json::from_str(
+            &Panel::default()
+                .exchange("setup", &host.invocation())
+                .unwrap(),
+        )
+        .unwrap();
+        for id in ["linux-x64", "macos-arm64", "macos-x64"] {
+            let path = setup["installed"][id].as_str().unwrap();
+            assert_eq!(host::fs::read_bytes(path).unwrap(), id.as_bytes());
+        }
+        assert!(setup["installed"]["windows-x64"].is_null());
     }
 }
 
@@ -69,10 +149,37 @@ use openidea_plugin::{
 use serde_json::{Value, json};
 
 const HELPER: &str = "openidea-rust-profiler";
-#[cfg(target_arch = "wasm32")]
-const BUNDLE: &[u8] = include_bytes!(env!("PROFILER_LINUX_X64"));
-#[cfg(not(target_arch = "wasm32"))]
-const BUNDLE: &[u8] = b"fixture";
+macro_rules! helper {
+    ($id:literal, $label:literal, $file:literal) => {{
+        #[cfg(all(target_arch = "wasm32", universal))]
+        let bytes = include_bytes!(concat!(
+            env!("PROFILER_HELPERS"),
+            "/profiler-",
+            $id,
+            "/",
+            $file
+        ));
+        #[cfg(all(target_arch = "wasm32", not(universal)))]
+        let bytes = include_bytes!(concat!(env!("PROFILER_HELPERS"), "/", $file));
+        #[cfg(not(target_arch = "wasm32"))]
+        let bytes = $id.as_bytes();
+        ($id, $label, bytes)
+    }};
+}
+const BUNDLES: &[(&str, &str, &[u8])] = &[
+    #[cfg(bundle = "linux-x64")]
+    helper!("linux-x64", "Linux x64", "openidea-rust-profiler"),
+    #[cfg(bundle = "windows-x64")]
+    helper!("windows-x64", "Windows x64", "openidea-rust-profiler.exe"),
+    #[cfg(bundle = "macos-x64")]
+    helper!("macos-x64", "macOS Intel", "openidea-rust-profiler"),
+    #[cfg(bundle = "macos-arm64")]
+    helper!(
+        "macos-arm64",
+        "macOS Apple Silicon",
+        "openidea-rust-profiler"
+    ),
+];
 
 #[derive(Default)]
 pub struct Panel {
@@ -94,33 +201,66 @@ impl Plugin for Panel {
     }
 }
 impl Panel {
-    fn install(&self) -> Result<Value, Error> {
-        if !self.allow_chmod {
+    fn helper_path(platform: &str) -> Result<String, Error> {
+        Ok(format!(
+            "{}/{}-{platform}-v2-{HELPER}{}",
+            host::fs::plugin_dir()?,
+            env!("CARGO_PKG_VERSION"),
+            if platform == "windows-x64" {
+                ".exe"
+            } else {
+                ""
+            }
+        ))
+    }
+
+    fn setup(&self, reason: &str) -> Result<String, Error> {
+        let mut installed = json!({});
+        let mut platforms = Vec::new();
+        for &(id, label, bytes) in BUNDLES {
+            platforms.push((id, label));
+            let path = Self::helper_path(id)?;
+            if host::fs::read_bytes(&path).is_ok_and(|file| file == bytes) {
+                installed[id] = json!(path);
+            }
+        }
+        Ok(json!({"setup":reason,"platforms":platforms,"installed":installed,"chmod":self.allow_chmod}).to_string())
+    }
+
+    fn install(&self, platform: &str) -> Result<Value, Error> {
+        let &(_, label, bytes) = BUNDLES
+            .iter()
+            .find(|&&(id, _, _)| id == platform)
+            .ok_or("Unsupported project host.")?;
+        let windows = platform == "windows-x64";
+        if !windows && !self.allow_chmod {
             return Err("Allow process:chmod in Permissions to install the helper.".into());
         }
-        let path = format!(
-            "{}/{}-{HELPER}",
-            host::fs::plugin_dir()?,
-            env!("CARGO_PKG_VERSION")
-        );
+        let path = Self::helper_path(platform)?;
+        let mode = if windows {
+            ""
+        } else {
+            " and run chmod 700 on it"
+        };
         if !host::confirm(
             "Install Rust Profiler helper?",
             &format!(
-                "Linux x86-64 only. Write the bundled executable to {path} and run chmod 700 on it? You must approve the helper separately."
+                "Write the bundled {label} executable to {path}{mode}? You must approve the helper separately."
             ),
         )? {
             return Ok(json!({"cancelled":true}));
         }
-        host::fs::write_bytes(&path, BUNDLE)?;
-        if host::fs::read_bytes(&path)? != BUNDLE {
+        host::fs::write_bytes(&path, bytes)?;
+        if host::fs::read_bytes(&path)? != bytes {
             return Err("Helper verification failed".into());
         }
-        if host::run_process("chmod", &["700".into(), "--".into(), path.clone()], None)?.status
-            != Some(0)
+        if !windows
+            && host::run_process("chmod", &["--".into(), "700".into(), path.clone()], None)?.status
+                != Some(0)
         {
             return Err("Could not make the helper executable.".into());
         }
-        Ok(json!({"helperPath":path}))
+        Ok(json!({"helperPath":path,"platform":platform}))
     }
     fn exchange(&mut self, request: &str, ctx: &Invocation) -> Result<String, Error> {
         let project = ctx.project().ok_or("Open a trusted Cargo project.")?;
@@ -141,8 +281,11 @@ impl Panel {
             if self.worker.is_some() {
                 return Err("A session is already active.".into());
             }
-            if request == "install" {
-                return Ok(self.install()?.to_string());
+            if request == "setup" {
+                return self.setup("Update the helper to see live build output.");
+            }
+            if let Some(platform) = request.strip_prefix("install ") {
+                return Ok(self.install(platform)?.to_string());
             }
             let args = if request == "list" {
                 vec!["--list"]
@@ -175,7 +318,7 @@ impl Panel {
             let command = host::Command::new(HELPER).args(args);
             let child = match host::start_stream(&command, Some(&project), None) {
                 Ok(c) => c,
-                Err(e) => return Ok(json!({"setup":e.to_string()}).to_string()),
+                Err(e) => return self.setup(&e.to_string()),
             };
             self.worker = Some((root, child));
         }

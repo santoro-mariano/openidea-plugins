@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Native desktop profiling
+
+- Follow the guided setup to install the helper and check its connection.
+- Watch Cargo output and elapsed build time before the graphs appear.
+- Profile Rust apps on Windows x64, Intel Macs and Apple Silicon Macs as well as Linux x64.
+- Select the project host during helper setup. Windows skips the chmod permission.
+
 ## [0.1.0]
 
 ### Live profiling on Linux x86-64

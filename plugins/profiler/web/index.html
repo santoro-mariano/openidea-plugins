@@ -40,19 +40,35 @@
         <option value="300">5 min</option>
       </select>
     </header>
-    <div id="setup" hidden>
-      <strong>Set up Rust Profiler · Linux x86-64</strong>
-      <p id="instructions">
-        Allow process:chmod in Permissions, then install the bundled helper. You
-        can revoke chmod afterward. If already installed, approve the helper and
-        refresh.
-      </p>
-      <input id="path" aria-label="Helper location" hidden readonly />
-      <div class="row">
-        <button id="install" class="primary">Install helper</button
-        ><button id="permissions">Permissions…</button>
-      </div>
+    <div id="upgrade" hidden>
+      <span>Update the helper for live Cargo output.</span>
+      <button id="updateHelper">Update helper</button>
     </div>
+    <section id="setup" hidden>
+      <div class="setupHeading">
+        <strong id="step"></strong>
+        <label id="hostLabel">Project host <select id="platform"></select></label>
+      </div>
+      <p id="instructions"></p>
+      <div id="location" hidden>
+        <input id="path" aria-label="Helper location" readonly />
+        <button id="copyPath">Copy path</button>
+      </div>
+      <div class="setupActions">
+        <button id="install" class="primary">Install helper</button>
+        <button id="permissions">Open Permissions</button>
+        <button id="verify" class="primary">Check connection</button>
+      </div>
+      <details id="reason"><summary>Connection details</summary><p id="cause"></p></details>
+    </section>
+    <section id="build" hidden>
+      <div class="buildHeading">
+        <strong id="phase"></strong>
+        <span id="buildTarget"></span>
+        <span id="buildTime"></span>
+      </div>
+      <pre id="output" tabindex="0" aria-label="Cargo build output"></pre>
+    </section>
     <div id="error" role="alert" hidden></div>
     <div id="charts">
       <div class="metric memory">

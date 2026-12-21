@@ -32,13 +32,63 @@ footer .grow {
   padding: 10px 14px;
   border-bottom: 1px solid var(--line);
 }
+#setup {
+  flex: 1 0 auto;
+  padding: 14px;
+}
+.setupHeading, .setupActions, #upgrade, #location, .buildHeading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.setupHeading, #upgrade {
+  justify-content: space-between;
+}
 #setup p {
-  margin: 5px 0 9px;
-  color: var(--dim);
+  margin: 8px 0 12px;
+  max-width: 72ch;
+}
+#location {
+  margin-bottom: 10px;
 }
 #path {
-  width: 100%;
-  margin-bottom: 8px;
+  flex: 1 1 155px;
+  font: 12px var(--openidea-font-mono, monospace);
+}
+#reason {
+  margin-top: 12px;
+  color: var(--dim);
+  font-size: 12px;
+}
+#reason summary { cursor: pointer; }
+#upgrade, .buildHeading {
+  padding: 6px 12px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--line);
+}
+#build {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 100px;
+}
+#buildTarget {
+  color: var(--dim);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  flex: 1;
+}
+#buildTime, #step { color: var(--link); }
+#output {
+  margin: 0;
+  padding: 10px 12px;
+  flex: 1;
+  overflow: auto;
+  white-space: pre;
+  user-select: text;
+  font: 12px/1.55 var(--openidea-font-mono, monospace);
 }
 #error {
   white-space: pre-wrap;

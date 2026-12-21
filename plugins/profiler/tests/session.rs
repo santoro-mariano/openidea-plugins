@@ -1,4 +1,4 @@
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -26,10 +26,22 @@ fn profiles_only_the_selected_binary_and_stops_it() {
     }"#,
     )
     .unwrap();
+    fs::write(
+        root.join("build.rs"),
+        r#"fn main() {
+        let start = std::time::Instant::now();
+        while !std::path::Path::new("progress-seen").exists() {
+            assert!(start.elapsed().as_secs() < 5, "No live Cargo output");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }"#,
+    )
+    .unwrap();
     let helper = || {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_openidea-rust-profiler"));
         cmd.current_dir(root)
             .env_remove("CARGO_TARGET_DIR")
+            .env("CARGO_BUILD_TARGET", "thumbv8m.main-none-eabihf")
             .env("CARGO_NET_OFFLINE", "true")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
@@ -38,7 +50,10 @@ fn profiles_only_the_selected_binary_and_stops_it() {
     let mut list = helper().arg("--list").spawn().unwrap();
     let targets: Value = serde_json::from_reader(list.stdout.take().unwrap()).unwrap();
     assert!(list.wait().unwrap().success());
-    assert_eq!(targets, json!({"targets":["sample:sample"]}));
+    assert_eq!(
+        targets,
+        json!({"buildLog":true,"targets":["sample:sample"]})
+    );
     for stop in [false, true] {
         let mut child = helper()
             .args(["--profile", "sample:sample"])
@@ -47,6 +62,12 @@ fn profiles_only_the_selected_binary_and_stops_it() {
         let mut events = vec![];
         for line in BufReader::new(child.stdout.take().unwrap()).lines() {
             let event: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if event["build"]
+                .as_str()
+                .is_some_and(|line| line.contains("Compiling sample"))
+            {
+                fs::write(root.join("progress-seen"), "").unwrap();
+            }
             if stop && event.get("sample").is_some() {
                 writeln!(child.stdin.as_mut().unwrap(), "stop").unwrap();
             }
@@ -57,12 +78,16 @@ fn profiles_only_the_selected_binary_and_stops_it() {
         if stop {
             assert_eq!(last["stopped"], true);
         } else {
-            assert_eq!(last["exit"], 7);
+            assert!(
+                root.join("progress-seen").exists(),
+                "No live compile event: {events:?}"
+            );
+            assert_eq!(last["exit"], 7, "{events:?}");
             assert!(
                 events
                     .iter()
                     .any(|e| e["sample"]["rss"].as_u64().unwrap_or(0) > 0
-                        && e["sample"]["threads"] == 2
+                        && e["sample"]["threads"].as_u64().unwrap_or(0) >= 2
                         && e["sample"]["cpu"].as_f64().unwrap_or(0.) > 0.),
                 "{events:?}"
             );
