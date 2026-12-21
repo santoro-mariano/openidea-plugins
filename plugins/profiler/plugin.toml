@@ -1,6 +1,6 @@
 id = "santoro-mariano.rust-profiler"
 name = "Rust Profiler"
-version = "0.1.0"
+version = "0.1.1"
 description = "Build a native Rust binary and graph its resident memory, CPU usage and thread count on Linux, macOS and Windows."
 authors = ["Mariano Santoro"]
 license = "MIT"

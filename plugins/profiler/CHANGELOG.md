@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.1](https://github.com/santoro-mariano/openidea-plugins/compare/rust-profiler-v0.1.0...rust-profiler-v0.1.1) - 2026-12-21
+
 ### Native desktop profiling
 
 - Follow the guided setup to install the helper and check its connection.
