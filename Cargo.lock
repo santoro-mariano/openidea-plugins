@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "electronics-toolkit"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "openidea-plugin",
  "serde",
@@ -240,7 +240,7 @@ version = "0.1.0"
 
 [[package]]
 name = "pio-assembly"
-version = "0.1.1"
+version = "0.1.2"
 dependencies = [
  "openidea-plugin",
  "pio-analysis",
@@ -282,7 +282,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rust-crate-manager"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "chrono",
  "form_urlencoded",

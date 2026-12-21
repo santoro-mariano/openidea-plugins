@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/santoro-mariano/openidea-plugins/compare/pio-assembly-v0.1.1...pio-assembly-v0.1.2) - 2026-12-21
+
+### Added
+
+- *(branding)* unify Marketplace icons with the Graphite template
+
 ## [0.1.1](https://github.com/santoro-mariano/openidea-plugins/compare/pio-assembly-v0.1.0...pio-assembly-v0.1.1) - 2026-12-21
 
 ### Added

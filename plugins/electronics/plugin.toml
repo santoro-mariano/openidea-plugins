@@ -1,6 +1,6 @@
 id = "santoro-mariano.electronics-toolkit"
 name = "Board Console"
-version = "0.1.2"
+version = "0.1.3"
 description = "Monitors USB serial ports and uploads firmware using picotool, espflash, Arduino CLI, PlatformIO or dfu-util."
 authors = ["Mariano Santoro"]
 license = "MIT"
