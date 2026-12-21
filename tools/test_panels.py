@@ -5,6 +5,16 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 class Panels(unittest.TestCase):
+    def test_profiler_uses_primary_right_dock(self):
+        import tomllib
+        base = ROOT / "plugins/profiler"
+        manifest = tomllib.loads((base / "plugin.toml").read_text())
+        view, = manifest["contributes"]["views"]
+        self.assertEqual(view["location"], "right")
+        self.assertFalse(view.get("secondary", False))
+        self.assertTrue((base / view["icon"]).is_file())
+        self.assertIn("on-view:" + view["id"], manifest["activation"])
+
     def test_packages(self):
         import tomllib
         for name in ["electronics", "crates"]:

@@ -29,13 +29,43 @@ It runs locally without network, process, or file system permissions.
 
 ## Development builds
 
-Build both tool windows with `make panels`. Link each folder with
-`openidea-plugin link plugins/electronics` and `openidea-plugin link plugins/crates`,
+Build all three tool windows with `make panels`. Link the desired folder with
+`openidea-plugin link plugins/electronics`, `openidea-plugin link plugins/crates`, or
+`openidea-plugin link plugins/profiler`,
 then refresh Settings → Plugins. The unsigned packages are
-`target/electronics.oiplugin` and `target/crates.oiplugin`.
+`target/electronics.oiplugin`, `target/crates.oiplugin`, and `target/profiler.oiplugin`.
 
 Open a trusted project at its root. For the crate manager, use the Cargo
 package or workspace root. Review the project and save edits first.
+
+### Rust Profiler
+
+Run `make profiler` on Linux x86-64 to build the plugin and its bundled
+Rust helper. Open the chart icon on the upper right sidebar in a trusted Cargo workspace.
+The panel
+uses `project.read` to keep the session tied to that workspace.
+
+1. If prompted, allow `process:chmod` under **Permissions** and click
+   **Install helper**. Confirm the private path. Revoke chmod afterward.
+2. Under `process:openidea-rust-profiler`, choose the installed executable
+   and refresh. Both process permissions are high risk. The helper runs Cargo
+   metadata to list binaries, then builds and runs the selected program
+   only after confirmation. Use projects you trust.
+3. Choose a package and binary, then click **Profile Rust**. The helper
+   builds a release binary for `x86_64-unknown-linux-gnu` and launches it
+   from the workspace root. This can download dependencies and update
+   Cargo.lock. It bypasses Cargo runners and requires no app instrumentation.
+
+The graphs sample only the launched process every 250 ms. Resident memory
+includes code and mapped pages. Peak is the highest sampled value. CPU
+usage counts 100% per core. Hover to inspect a sample or pause the chart
+while recording continues. The panel keeps up to five minutes of readings
+after exit. **Stop** terminates the build or app process group.
+
+This prototype targets noninteractive apps without arguments. It discards
+application output and does not attach to IDE Run or Debug sessions.
+Very short runs may finish before a CPU reading. It cannot profile firmware
+on a connected board.
 
 ### Board Console
 
@@ -108,6 +138,11 @@ modify manifests and the lockfile when you confirm a command. Allow
 for confirmed manifest edits made by the plugin, including workspace
 declarations and member inheritance.
 
+The **Info** tab shows **Authors** when Cargo has author names for the
+selected source and version. **Published by** identifies the crates.io
+account that published that release. Missing fields and email addresses
+are hidden. Neither Info field requires an additional request.
+
 **Workspace** lists root `[workspace.dependencies]` declarations, including
 unused ones. In **Members**, toggle cards to add or remove inheritance.
 **Review changes** shows the manifest diff before you apply it. **Reset**
@@ -136,6 +171,30 @@ Opening or refreshing the panel loads popular
 crates and checks direct crates.io dependency names for newer stable versions.
 Offline, the panel still shows local declarations. The transitive graph
 requires resolved Cargo metadata.
+
+In **Settings → Plugins → Rust Crate Manager**, choose a **Release cooldown**
+and refresh the Crates panel. **Off** is the default. **Minimum age** counts
+full 24-hour periods (seven by default). **Fixed cutoff date** includes the
+entire selected UTC day. Search and update suggestions check crates.io release
+histories when the summary alone cannot establish eligibility. The version
+picker keeps installed releases visible. Releases with missing dates are
+otherwise hidden. **Update all** is disabled while filtering. This filters
+suggestions only. Cargo can still resolve newer versions, including transitive
+dependencies, so review the proposed changes before applying them.
+
+When Cargo resolves a version, the dependency list shows that version even
+during a cooldown. The workspace header also shows the declared requirement.
+Available updates sort by the publication date of the installed release,
+oldest first. Crate Manager requests release histories for updatable crates
+in the background. Updates with unknown dates follow the dated updates.
+
+When the panel opens or refreshes, it checks Cargo.lock with the project
+host’s optional `cargo-audit` and local RustSec advisory database. The check
+does not fetch advisories or check for yanked crates. Hover over a red **!**
+to see the affected installed version, advisory ID and title. Only matching
+crates.io releases are flagged. **RustSec · unavailable** means the check
+could not run or return a usable report. Results depend on the local database
+and audit configuration. Keep the advisory database up to date separately.
 
 **Update all** previews compatible updates for the visible crates with up
 arrows. Search or select a member to narrow the list. Cargo respects existing
@@ -192,11 +251,25 @@ Each plugin has its own folder under `plugins/`. The PIO analyzer in
 `crates/pio-parser/` works independently of the editor. The adapter converts
 its byte ranges to UTF-16 positions for OpenIDEA editor requests.
 
+## What's New in OpenIDEA
+
+Each plugin keeps its own `CHANGELOG.md`. Start a new plugin with a section
+for its first version, such as `## [0.1.0]`. For later releases, write the
+user-facing changes under `## [Unreleased]` with `###` subheadings. Include
+all changes for that plugin because these notes replace the generated
+commit summary during automatic release preparation. Leave the section
+empty to use the generated summary.
+
+The Make targets extract the version in `plugin.toml` into
+`dist/whats-new.md` and bundle it with the plugin. Linked builds also show
+pending notes under **In development**. To preview the result, rebuild
+the plugin, refresh **Settings → Plugins**, and select **What's New**.
+
 ## Automatic GitHub releases
 
 After checks pass on a push to `main`, Release-plz prepares versions and
-changelogs for changed plugins. Shared panel code affects both panels.
-The parser and native helper receive tags, with their changes included
+changelogs for changed plugins. Shared styles affect all three panels.
+The parser and Board Console helper receive tags, with their changes included
 in the corresponding plugin releases. The job signs and verifies the
 OpenIDEA packages before pushing signed version commits and tags together.
 Pull requests only run checks. Marketplace submissions are separate.

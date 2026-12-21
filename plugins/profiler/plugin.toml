@@ -1,0 +1,30 @@
+id = "santoro-mariano.rust-profiler"
+name = "Rust Profiler"
+version = "0.1.0"
+description = "Build a native Rust binary and graph its resident memory, CPU usage and thread count on Linux x86-64."
+authors = ["Mariano Santoro"]
+license = "MIT"
+change-notes-file = "dist/whats-new.md"
+categories = ["tools"]
+icon = "icon.svg"
+engines.openidea = "^1.24"
+wasm = "dist/plugin.wasm"
+activation = ["on-view:profiler"]
+
+[capabilities]
+required = ["project.read"]
+optional = ["process:openidea-rust-profiler", "process:chmod"]
+
+[capabilities.reasons]
+"project.read" = "Associate each profiling session with its trusted Cargo project."
+"process:openidea-rust-profiler" = "List Cargo binaries, build and run the selected app, and sample only its process."
+"process:chmod" = "Make the bundled Linux helper executable during setup. Revoke after setup."
+
+[[contributes.views]]
+id = "profiler"
+title = "Rust Profiler"
+location = "right"
+secondary = false
+icon = "chart.svg"
+web = "web/index.html"
+header = "none"

@@ -31,13 +31,75 @@ function statusLine(text, failed = false) {
   $("status").textContent = text;
   $("status").className = failed ? "error" : "muted";
 }
+let dateTimer,
+  checkingName,
+  nextCheck = 0;
+function checkedRows(rows) {
+  return rows.filter((row) => !row.checkDate);
+}
+function pendingResult() {
+  if (resultsQuery !== queryText()) return;
+  const terms = searchFilter(resultsQuery).query.split(" ");
+  return results.find(
+    (row) =>
+      row.checkDate && terms.every((t) => row.name.toLowerCase().includes(t)),
+  );
+}
+function checkDates() {
+  if (
+    checkingName ||
+    busy ||
+    tasks.length ||
+    review ||
+    searchTimer !== undefined
+  )
+    return;
+  const hit = pendingResult(),
+    update =
+      updates.find((row) => row.checkDate) ||
+      updates.find((row) => row.installedAt === undefined);
+  const row = (queryText() && hit) || update || hit;
+  if (!row) return;
+  checkingName = row.name;
+  nextCheck = Date.now() + 1100;
+  const current = updates
+    .filter((u) => u.name === row.name)
+    .map((u) => u.version);
+  request("eligible", { name: row.name, current });
+}
+function scheduleDates() {
+  if (
+    !(
+      pendingResult() ||
+      updates.some((row) => row.checkDate || row.installedAt === undefined)
+    )
+  )
+    return;
+  clearTimeout(dateTimer);
+  dateTimer = setTimeout(checkDates, Math.max(100, nextCheck - Date.now()));
+}
+function resolveDate({ name, version, stable, newerThan, dates = {} }) {
+  results = results.flatMap((row) => {
+    if (!row.checkDate || row.name !== name) return [row];
+    return version ? [{ ...row, version, checkDate: false }] : [];
+  });
+  updates = updates.flatMap((row) => {
+    if (row.name !== name) return [row];
+    const installedAt = dates[row.version] ?? null;
+    if (!row.checkDate) return [{ ...row, installedAt }];
+    return stable && newerThan.includes(row.version)
+      ? [{ ...row, latest: stable, checkDate: false, installedAt }]
+      : [];
+  });
+  list();
+}
 function enqueue(op, fields = {}, first = false) {
   tasks = tasks.filter((t) => t.op !== op);
   tasks[first ? "unshift" : "push"]({ op, fields });
   pump();
 }
 function pump() {
-  if (busy || review) return;
+  if (busy || checkingName || review) return;
   const next = tasks.shift();
   if (next) {
     if (next.op === "search") {
@@ -62,7 +124,7 @@ function pump() {
             (d) => !$("scope").value || d.member === $("scope").value,
           ).length +
             " direct declarations · " +
-            updates.filter(
+            checkedRows(updates).filter(
               (d) => !$("scope").value || d.member === $("scope").value,
             ).length +
             " with updates"
@@ -178,8 +240,10 @@ function group(label, rows, empty, specs) {
     const button = document.createElement("button");
     button.id = "updateAll";
     button.textContent = "Update all";
-    button.title = "Preview compatible lockfile updates for visible crates";
-    button.disabled = !!busy;
+    button.title = data.cooldown
+      ? "Update all cannot enforce the release cooldown"
+      : "Preview compatible lockfile updates for visible crates";
+    button.disabled = !!busy || !!data.cooldown;
     button.onclick = (event) => {
       event.preventDefault();
       warning = "";
@@ -219,22 +283,54 @@ function group(label, rows, empty, specs) {
   }
   return box;
 }
+function installedVersions(row) {
+  const refs = row?.refs ?? (row?.parents ? [row] : []);
+  return new Set(
+    refs.flatMap((r) => r.version?.split(", ") || []).filter(Boolean),
+  );
+}
+function vulnerabilities(row) {
+  if (!data.audit) return [];
+  const refs = row.refs ?? (row.parents ? [row] : []);
+  const versions = installedVersions({
+    refs: refs.filter((r) => r.registry && !r.git),
+  });
+  return Array.from(versions).flatMap((v) =>
+    (data.audit[row.name + "@" + v] || []).map(
+      (finding) => v + " · " + finding,
+    ),
+  );
+}
 function crateItem(row) {
   const item = document.createElement("button");
   const name = document.createElement("strong"),
     version = document.createElement("small");
   name.textContent = row.key || row.name;
-  const installed = row.refs
-    ? [
-        ...new Set(
-          row.refs.map((r) => (atRoot() ? r.req : r.version || r.req)),
-        ),
-      ].join(", ")
-    : row.version;
-  version.textContent = installed || "";
+  const installed = installedVersions(row);
+  version.textContent = installed.size
+    ? [...installed].join(", ")
+    : row.refs
+      ? [...new Set(row.refs.map((r) => r.req))].join(", ")
+      : row.version || "";
+  if (row.oldest !== undefined)
+    version.title =
+      "Installed release published " +
+      new Date(row.oldest).toISOString().slice(0, 10);
   item.className = "item";
   item.dataset.name = row.name;
   item.title = row.description || row.name;
+  const findings = vulnerabilities(row);
+  if (findings.length) {
+    const alert = document.createElement("span");
+    alert.className = "advisory";
+    alert.textContent = "!";
+    alert.setAttribute("aria-hidden", "true");
+    const warning =
+      "Known vulnerabilities in installed releases\n" + findings.join("\n");
+    item.title += "\n" + warning;
+    item.setAttribute("aria-description", warning);
+    item.append(alert);
+  }
   item.append(name);
   const metadata = [];
   const sourceText = sourceBadge(data, $("scope").value, row.refs);
@@ -309,7 +405,13 @@ function updateAvailable() {
   const { box, rows, body } = availableView;
   const viewport = $("list").getBoundingClientRect();
   if (body) renderWindow(body, rows, viewport);
-  if (!nextCursor || searchError || emptyPages >= emptyPageLimit) return;
+  if (
+    pendingResult() ||
+    !nextCursor ||
+    searchError ||
+    emptyPages >= emptyPageLimit
+  )
+    return;
   const bottom = box.getBoundingClientRect().bottom;
   if (bottom >= viewport.top && bottom <= viewport.bottom + 120) loadMore();
 }
@@ -360,9 +462,12 @@ function availableGroup(rows) {
     hint = "Enter a " + criteria.pending + " after the colon.";
   else if (searchError) hint = searchError;
   else if (resultsQuery !== query) hint = "Searching crates.io…";
+  else if (pendingResult()) hint = "Checking release dates…";
   else if (nextCursor)
     hint =
       emptyPages >= emptyPageLimit ? "No matches yet." : "Searching crates.io…";
+  else if (data.cooldown && !results.length)
+    hint = "No matching releases within the cutoff.";
   else if (results.length) hint = "No additional matches.";
   else if (query) hint = "No results for “" + query + "” on crates.io.";
   const box = group("Available", rows, hint);
@@ -390,8 +495,8 @@ function availableGroup(rows) {
 function list(appending = false) {
   const groups = catalog(
     data,
-    resultsQuery === queryText() ? results : [],
-    updates,
+    resultsQuery === queryText() ? checkedRows(results) : [],
+    checkedRows(updates),
     $("scope").value,
     $("query").value,
   );
@@ -520,8 +625,6 @@ function downloadField(id, count) {
   const valid = Number.isSafeInteger(count) && count >= 0;
   $(id).hidden = $(id + "Label").hidden = !valid;
   $(id).textContent = valid ? count.toLocaleString("en-US") : "";
-  $("downloadInfo").hidden =
-    $("totalDownloads").hidden && $("versionDownloads").hidden;
   return valid;
 }
 function metadata({
@@ -615,7 +718,9 @@ function filterFlags() {
   $("featureMessage").textContent = !versions.length
     ? pendingDetails && !detailError
       ? "Loading features…"
-      : "Feature information unavailable."
+      : data.cooldown && !detailError
+        ? "No releases within the cutoff."
+        : "Feature information unavailable."
     : query && !visible
       ? "No matching features."
       : !visible && $("bundle").hidden
@@ -629,11 +734,35 @@ function current() {
     (d) => members.includes(d.member) && d.kind === $("kind").value,
   );
 }
+function versionInfo(dep, entry) {
+  const source = dep ?? selection.refs?.[0] ?? selection;
+  const origin = source.git
+    ? "git"
+    : source.registry === false
+      ? "local"
+      : "registry";
+  const key = origin + ":" + selection.name + "@" + $("version").value;
+  const authors = data.authors?.[key]?.join(", ");
+  for (const [id, value] of [
+    ["authors", authors],
+    ["publishedBy", origin === "registry" && entry?.publishedBy],
+  ]) {
+    $(id).hidden = $(id + "Label").hidden = !value;
+    $(id).textContent = value || "";
+  }
+  if (downloadField("versionDownloads", entry?.downloads))
+    $("versionDownloadsLabel").textContent = "Version " + entry.version;
+  $("downloadInfo").hidden = [
+    "authors",
+    "publishedBy",
+    "totalDownloads",
+    "versionDownloads",
+  ].every((id) => $(id).hidden);
+}
 function features(keep = false) {
   const dep = current(),
     entry = versions.find((v) => v.version === $("version").value);
-  if (downloadField("versionDownloads", entry?.downloads))
-    $("versionDownloadsLabel").textContent = "Version " + entry.version;
+  versionInfo(dep, entry);
   if (!keep) $("defaults").checked = dep?.defaults ?? true;
   const included = $("defaults").checked ? entry?.defaults || [] : [];
   const choices = featureChoices(
@@ -665,7 +794,7 @@ function showSourceIcon(source) {
 function controls() {
   syncRowActions();
   const batch = $("updateAll");
-  if (batch) batch.disabled = !!busy;
+  if (batch) batch.disabled = !!busy || !!data.cooldown;
   if (!selection) return;
   const dep = current(),
     version = $("version").value;
@@ -680,6 +809,8 @@ function controls() {
     $("features").querySelectorAll("input:checked").length;
   filterFlags();
   const status = versionStatus(dep, selection, atRoot());
+  $("resolvedVersion").textContent =
+    atRoot() && dep?.version ? "Installed " + dep.version : "";
   $("installed").textContent = status.text;
   $("installed").classList.toggle("installedPill", status.installed);
   $("installed").classList.toggle("declaredPill", status.declared);
@@ -841,7 +972,7 @@ function members() {
       : Object.keys(data.members);
   const first =
     refs.find((d) =>
-      updates.some(
+      checkedRows(updates).some(
         (u) => u.name === d.name && u.member === d.member && u.kind === d.kind,
       ),
     ) || refs[0];
@@ -917,7 +1048,10 @@ function setVersion(value) {
 }
 
 function showVersions(info, preferred) {
-  versions = info.versions;
+  const installed = installedVersions(selection);
+  versions = info.versions.filter(
+    (v) => !v.excluded || installed.has(v.version),
+  );
   versionList.replaceChildren(
     ...versions.map(({ version, publishedAt }, i) => {
       const option = document.createElement("div");
@@ -1047,7 +1181,7 @@ function choose(row) {
   selection = row;
   const dep =
     row.refs?.find((d) =>
-      updates.some(
+      checkedRows(updates).some(
         (u) =>
           u.name === row.name && u.member === d.member && u.kind === d.kind,
       ),
@@ -1064,7 +1198,10 @@ function choose(row) {
   versionButton.value = "";
   const preferred = preferredVersion(row, dep);
   if (cached) showVersions(cached, preferred);
-  else setVersion(preferred || "");
+  else
+    setVersion(
+      data.cooldown ? dep?.version || row.version || "" : preferred || "",
+    );
   members();
   list();
   if (pendingDetails) enqueue("details", pendingDetails, true);
@@ -1105,6 +1242,10 @@ function previewDependency(row, dep, remove, fields) {
   );
 }
 function report(msg) {
+  if (msg.busy === "eligible") {
+    statusLine("Checking release dates for " + checkingName + "…");
+    return;
+  }
   if (msg.busy) {
     busy = msg.busy;
     if (activeCursor) syncPageSkeleton();
@@ -1124,7 +1265,17 @@ function report(msg) {
     controls();
   }
   if (msg.members) {
+    if (msg.cooldown !== data.cooldown) detailCache.clear();
     data = msg;
+    const audit = $("auditStatus");
+    audit.textContent = data.audit
+      ? "RustSec · local"
+      : "RustSec · unavailable";
+    audit.title = data.audit
+      ? "Checked Cargo.lock against the local advisory database. Results depend on its age and audit configuration."
+      : "Requires Cargo.lock, cargo-audit and a local RustSec database on the project host.";
+    $("cooldown").textContent = data.cooldown || "";
+    $("cooldown").hidden = !data.cooldown;
     $("scope").hidden = !data.hasWorkspace;
     options($("scope"), [
       ...(data.hasWorkspace ? [[WORKSPACE, "Workspace"]] : []),
@@ -1137,6 +1288,7 @@ function report(msg) {
     if (searchTimer === undefined && !tasks.some((t) => t.op === "search"))
       enqueue("search", { query: queryText() });
   }
+  if (msg.eligible) resolveDate(msg.eligible);
   if (msg.updates) {
     updates = msg.updates;
     list();
@@ -1144,7 +1296,7 @@ function report(msg) {
       const row = catalog(
         data,
         [],
-        updates,
+        checkedRows(updates),
         $("scope").value,
         "",
       ).installed.find((r) => r.key === selection.key);
@@ -1203,7 +1355,15 @@ function report(msg) {
     tasks = [];
     enqueue("workspace");
   }
-  if (msg.error && busy === "details") {
+  if (msg.error && checkingName) {
+    resolveDate({ name: checkingName });
+    warning =
+      "Could not verify release dates for " +
+      checkingName +
+      ". Refresh to retry. " +
+      msg.error;
+    nextCheck = Date.now() + 60000;
+  } else if (msg.error && busy === "details") {
     if (activeDetails && activeDetails === pendingDetails) {
       detailError =
         (activeDetails.versionsOnly ? "Showing cached details. " : "") +
@@ -1222,12 +1382,14 @@ function report(msg) {
     statusLine(warning, true);
   }
   if (msg.done) {
+    checkingName = undefined;
     activeDetails = undefined;
     activeCursor = undefined;
     busy = "";
     if (availableView?.skeleton) syncPageSkeleton();
     controls();
     pump();
+    scheduleDates();
     scheduleAvailable();
   }
 }

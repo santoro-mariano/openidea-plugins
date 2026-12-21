@@ -82,6 +82,8 @@ impl Views for Panel {
 register_plugin!(Panel, views);
 
 mod changes;
+mod cooldown;
+use cooldown::Cooldown;
 mod registry;
 #[cfg(test)]
 mod tests;
@@ -90,6 +92,11 @@ mod workspace;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use workspace::Workspace;
+
+fn display_name(value: &str) -> Option<&str> {
+    let name = value.split('<').next()?.trim();
+    (!name.is_empty() && !name.contains('@')).then_some(name)
+}
 type Outcome<T> = Result<T, String>;
 
 fn explain(error: Error) -> String {
@@ -152,7 +159,15 @@ impl Panel {
         };
         let response = match op {
             "workspace" => {
-                serde_json::to_value(Workspace::load(&project)?).map_err(|e| e.to_string())?
+                let workspace = Workspace::load(&project)?;
+                let mut response = serde_json::to_value(&workspace).map_err(|e| e.to_string())?;
+                response["audit"] = json!(workspace.audit(&project));
+                match Cooldown::read() {
+                    Ok(Some(policy)) => response["cooldown"] = json!(policy.label),
+                    Err(error) => response["cooldown"] = json!(error),
+                    Ok(None) => {}
+                }
+                response
             }
             "preview" => {
                 self.pending = None;
@@ -174,6 +189,10 @@ impl Panel {
             "details" => registry::details(
                 identifier(msg["name"].as_str().unwrap_or_default())?,
                 msg["versionsOnly"] == true,
+            )?,
+            "eligible" => registry::eligible(
+                identifier(msg["name"].as_str().unwrap_or_default())?,
+                &msg["current"],
             )?,
             "updates" => registry::updates(&Workspace::load(&project)?)?,
             _ => return Err("Invalid operation.".into()),

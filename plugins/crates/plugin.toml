@@ -4,11 +4,15 @@ version = "0.1.3"
 description = "Reads Cargo metadata, queries crates.io and applies confirmed Cargo dependency changes."
 authors = ["Mariano Santoro"]
 license = "MIT"
+change-notes-file = "dist/whats-new.md"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.24"
 wasm = "dist/plugin.wasm"
 activation = ["on-view:crates"]
+
+[contributes.settings]
+schema = "settings.schema.json"
 
 [capabilities]
 required = ["project.read", "process:cargo"]
@@ -16,7 +20,7 @@ optional = ["net:crates.io", "project.write"]
 
 [capabilities.reasons]
 "project.read" = "Read workspace manifests and Cargo.lock to review dependency changes."
-"process:cargo" = "Read Cargo metadata, preview dependency changes and run confirmed Cargo operations."
+"process:cargo" = "Read Cargo metadata, run local cargo-audit checks when available, preview changes and run confirmed Cargo operations."
 "net:crates.io" = "Search crates, load features and check public registry dependencies for updates."
 "project.write" = "Save confirmed workspace and member manifest edits."
 

@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <title>Rust Profiler</title>
+    <link rel="stylesheet" href="panel.css" />
+    <link rel="stylesheet" href="profiler.css" />
+  </head>
+  <body>
+    <header>
+      <strong>Rust Profiler</strong>
+      <select id="target" aria-label="Cargo binary">
+        <option value="">Select a binary</option>
+      </select>
+      <button
+        class="iconButton"
+        id="refresh"
+        title="Refresh targets"
+        aria-label="Refresh targets"
+      >
+        <svg viewBox="0 0 20 20">
+          <path
+            d="M3 9a7 7 0 0 1 12-4l2 2m0-5v5h-5M17 11a7 7 0 0 1-12 4l-2-2m0 5v-5h5"
+          />
+        </svg>
+      </button>
+      <button class="primary" id="start" disabled>▶ Profile Rust</button>
+      <button id="stop" hidden>■ Stop</button>
+      <span class="grow"></span>
+      <button
+        id="freeze"
+        title="Freeze graphs while sampling continues"
+        disabled
+      >
+        Pause chart
+      </button>
+      <select id="range" aria-label="Time window">
+        <option value="30">30 s</option>
+        <option value="60" selected>1 min</option>
+        <option value="300">5 min</option>
+      </select>
+    </header>
+    <div id="setup" hidden>
+      <strong>Set up Rust Profiler · Linux x86-64</strong>
+      <p id="instructions">
+        Allow process:chmod in Permissions, then install the bundled helper. You
+        can revoke chmod afterward. If already installed, approve the helper and
+        refresh.
+      </p>
+      <input id="path" aria-label="Helper location" hidden readonly />
+      <div class="row">
+        <button id="install" class="primary">Install helper</button
+        ><button id="permissions">Permissions…</button>
+      </div>
+    </div>
+    <div id="error" role="alert" hidden></div>
+    <div id="charts">
+      <div class="metric memory">
+        <span>Resident memory</span><strong id="rss">—</strong
+        ><small id="peak">Peak —</small>
+      </div>
+      <div class="metric processor">
+        <span>CPU</span><strong id="cpu">—</strong><small>100% per core</small>
+      </div>
+      <div class="metric tasks">
+        <span>Threads</span><strong id="threads">—</strong
+        ><small>Live count</small>
+      </div>
+      <div id="plot">
+        <canvas
+          id="graph"
+          role="img"
+          aria-label="Resident memory, CPU usage and threads over time"
+        ></canvas>
+        <span id="empty">Choose a binary and select Profile Rust</span>
+      </div>
+    </div>
+    <footer>
+      <span role="status" id="status">Ready</span><span class="grow"></span
+      ><span id="elapsed"></span><span id="sampleRate">250 ms interval</span>
+    </footer>
+    <script src="history.js"></script>
+    <script src="app.js"></script>
+  </body>
+</html>

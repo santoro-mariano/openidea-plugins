@@ -189,8 +189,8 @@ test("downloads sit between the crate name and the Declared or Installed pill", 
   const html = readFileSync(new URL("../../plugins/crates/web/index.html", import.meta.url), "utf8");
   const headerIds = [...html.matchAll(/id="([^"]+)"/g)].map((match) => match[1]);
   const start = headerIds.indexOf("name");
-  assert.deepEqual(headerIds.slice(start, start + 4), [
-    "name", "downloadLine", "downloadCount", "installed",
+  assert.deepEqual(headerIds.slice(start, start + 5), [
+    "name", "downloadLine", "downloadCount", "resolvedVersion", "installed",
   ]);
 });
 test("the installed version and license are adjacent without a status dot", () => {
@@ -634,4 +634,39 @@ test("combined searches require registry membership and every name fragment", ()
     Array.from(groups.available, (r) => r.name),
     ["serde_json"],
   );
+});
+
+test("update rows use oldest installed publication first, unknown dates last", () => {
+  const { catalog } = model();
+  const deps = ["alpha", "bravo", "zulu", "delta", "charlie"].map((name) => ({
+    ...dep,
+    name,
+    key: name,
+    shared: true,
+  }));
+  const updates = deps
+    .slice(1)
+    .map((d, i) => ({
+      ...d,
+      installedAt: [
+        null,
+        "2020-01-01T00:00:00Z",
+        "2025-01-01T00:00:00Z",
+        "2025-01-01T00:00:00Z",
+      ][i],
+      latest: "2.0.0",
+    }));
+  for (const scope of ["a", ":workspace", ""]) {
+    const group = catalog(
+      { deps, workspaceDeps: deps, transitive: [] },
+      [],
+      updates,
+      scope,
+      "",
+    );
+    assert.deepEqual(
+      Array.from(group.installed, (r) => r.name),
+      ["zulu", "charlie", "delta", "bravo", "alpha"],
+    );
+  }
 });

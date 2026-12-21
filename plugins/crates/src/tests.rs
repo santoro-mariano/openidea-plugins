@@ -742,3 +742,175 @@ fn details_separate_total_and_version_downloads() {
     assert_eq!(d["downloads"], 200);
     assert_eq!(d["versions"][0]["downloads"], 0);
 }
+
+#[test]
+fn attribution_keeps_only_names_and_scopes_them_to_the_package() {
+    let h = fixture();
+    let mut meta = metadata();
+    meta["packages"][0]["authors"] = json!([
+        " Alice <alice@example.org> ",
+        "Bob",
+        "Bob",
+        "anon@example.org",
+        "<other@example.org>"
+    ]);
+    meta["packages"].as_array_mut().unwrap().push(json!({"id":"remote","name":"a","version":"0.1.0","manifest_path":"/outside/Cargo.toml","dependencies":[],"source":REG,"authors":["Team"]}));
+    process(&h, meta, false);
+    let result = call(&h, &mut Panel::default(), json!({"op":"workspace"})).unwrap();
+    assert_eq!(
+        result["authors"],
+        json!({"local:a@0.1.0":["Alice","Bob"],"registry:a@0.1.0":["Team"]})
+    );
+}
+
+#[test]
+fn publisher_is_version_specific_and_survives_cache_refresh() {
+    let h = fixture();
+    h.on_fetch(|_| Ok(HttpResponse{status:200,body:json!({"crate":{},"versions":[
+        {"num":"3","features":{},"yanked":false,"published_by":{"name":"Alice","login":"alice-dev"}},
+        {"num":"2","features":{},"yanked":false,"published_by":{"name":"alice@example.org","login":"bot"}},
+        {"num":"1","features":{},"yanked":false,"published_by":null}]}).to_string().into_bytes(),..Default::default()}));
+    for refresh in [false, true] {
+        let result = registry::details("sample", refresh).unwrap();
+        let versions = &result["details"]["versions"];
+        assert_eq!(versions[0]["publishedBy"], "Alice (@alice-dev)");
+        assert_eq!(versions[1]["publishedBy"], "@bot");
+        assert!(versions[2].get("publishedBy").is_none());
+    }
+}
+
+#[test]
+fn cooldown_filters_recent_releases_and_guards_batch() {
+    let h = fixture();
+    h.set_setting("releasePolicy", r#""date""#);
+    h.set_setting("releaseDate", r#""2026-02-28""#);
+    h.on_fetch(|req| {
+        let body=if req.url.contains('?'){
+            json!({"crates":[{"id":"sample","max_stable_version":"2.0.0","updated_at":"2026-03-01T00:00:00Z"},{"id":"old","max_version":"1.0.0","updated_at":"2025-12-01T00:00:00Z"}]})
+        } else {
+            json!({"versions":[
+                {"num":"2.0.0","yanked":false,"features":{},"created_at":"2026-03-01T00:00:00Z"},
+                {"num":"1.1.0","yanked":true,"created_at":"2025-01-01T00:00:00Z"},
+                {"num":"1.0.0","yanked":false,"features":{},"created_at":"2026-02-28T23:59:59.999999Z"},
+                {"num":"1.2.0","yanked":false,"features":{}}
+            ]})
+        };
+        Ok(HttpResponse{status:200,body:body.to_string().into_bytes(),..Default::default()})
+    });
+    let mut p = Panel::default();
+    assert_eq!(
+        call(&h, &mut p, json!({"op":"workspace"})).unwrap()["cooldown"],
+        "Through 2026-02-28 UTC"
+    );
+    let search = call(&h, &mut p, json!({"op":"search","query":""})).unwrap();
+    assert_eq!(search["results"][0]["checkDate"], true);
+    assert!(search["results"][1]["checkDate"].is_null());
+    let updates = call(&h, &mut p, json!({"op":"updates"})).unwrap();
+    assert_eq!(updates["updates"][0]["checkDate"], true);
+    let found = call(
+        &h,
+        &mut p,
+        json!({"op":"eligible","name":"sample","current":["1.0.0-beta.1","1.0.0","2.0.0"]}),
+    )
+    .unwrap();
+    assert_eq!(found["eligible"]["version"], "1.0.0");
+    assert_eq!(found["eligible"]["newerThan"], json!(["1.0.0-beta.1"]));
+    let details = registry::details("sample", true).unwrap();
+    let versions = &details["details"]["versions"];
+    assert_eq!(versions[0]["excluded"], true);
+    assert!(versions[1]["excluded"].is_null());
+    assert_eq!(versions[2]["excluded"], true);
+    assert!(
+        call(&h, &mut p, json!({"op":"preview","action":"updateAll"}))
+            .unwrap_err()
+            .contains("cooldown")
+    );
+    h.set_setting("releaseDate", r#""2026-02-29""#);
+    assert!(
+        registry::details("sample", true)
+            .unwrap_err()
+            .contains("YYYY-MM-DD")
+    );
+}
+
+#[test]
+fn rolling_cooldown_uses_full_days_and_fails_closed() {
+    let h = fixture();
+    h.set_setting("releasePolicy", r#""days""#);
+    h.set_setting("releaseDays", "7");
+    let now = "2026-03-05T12:00:00Z".parse().unwrap();
+    let cutoff = Cooldown::at(now).unwrap().unwrap();
+    assert!(cutoff.allows(&json!("2026-02-26T12:00:00Z")));
+    assert!(!cutoff.allows(&json!("2026-02-26T12:00:00.001Z")));
+    assert!(!cutoff.allows(&Value::Null));
+    h.set_setting("releaseDays", "0");
+    assert!(Cooldown::at(now).is_err());
+}
+
+#[test]
+fn enabling_cooldown_invalidates_a_pending_batch() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(
+        &h,
+        &mut p,
+        json!({"action":"updateAll","scope":":workspace","specs":["sample@1.0.0-beta.1"]}),
+    )
+    .unwrap();
+    h.set_setting("releasePolicy", r#""days""#);
+    assert!(apply(&h, &mut p, &plan).unwrap_err().contains("cooldown"));
+    assert_eq!(
+        h.process_runs().last().unwrap().args.last().unwrap(),
+        "--dry-run"
+    );
+}
+
+#[test]
+fn update_dates_use_locked_release_even_if_yanked() {
+    let h = fixture();
+    h.on_fetch(|_| {
+        Ok(HttpResponse {
+            status: 200,
+            body: json!({"versions":[
+                {"num":"1.0.0","created_at":"2020-01-01T00:00:00Z","yanked":true},
+                {"num":"2.0.0","created_at":"2025-01-01T00:00:00Z","yanked":false}
+            ]})
+            .to_string()
+            .into_bytes(),
+            ..Default::default()
+        })
+    });
+    let result = call(
+        &h,
+        &mut Panel::default(),
+        json!({"op":"eligible","name":"sample","current":["1.0.0"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        result["eligible"]["dates"],
+        json!({"1.0.0":"2020-01-01T00:00:00Z"})
+    );
+}
+
+#[test]
+fn local_audit_handles_findings_and_missing_tools() {
+    let h = fixture();
+    let mut p = Panel::default();
+    assert!(call(&h, &mut p, json!({"op":"workspace"})).unwrap()["audit"].is_null());
+    h.on_process("cargo",|args,stdin|{
+        if args[0]=="metadata" {
+            return Ok(ProcessOutput{status:Some(0),stdout:metadata().to_string(),stderr:String::new()});
+        }
+        assert_eq!(args,["audit","--no-fetch","--no-yanked","--json","--file","-"]);
+        assert!(stdin.unwrap().contains("sample"));
+        let findings=json!({"vulnerabilities":{"count":2,"list":[
+           {"package":{"name":"sample","version":"1.0.0-beta.1","source":REG},"advisory":{"id":"RUSTSEC-2020-0001","title":"Example"}},
+           {"package":{"name":"other","version":"2.0.0","source":"git+https://example.org"},"advisory":{"id":"RUSTSEC-2020-0002","title":"Other"}}
+        ]}});
+        Ok(ProcessOutput{status:Some(1),stdout:findings.to_string(),stderr:String::new()})
+    });
+    assert_eq!(
+        call(&h, &mut p, json!({"op":"workspace"})).unwrap()["audit"],
+        json!({"sample@1.0.0-beta.1":["RUSTSEC-2020-0001 · Example"]})
+    );
+}

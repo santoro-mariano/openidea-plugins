@@ -1,0 +1,32 @@
+{
+  "properties": {
+    "releasePolicy": {
+      "type": "string",
+      "title": "Release cooldown",
+      "description": "Limit suggested versions. Refresh the Crates panel after changing settings. Update all is unavailable while filtering.",
+      "enum": ["off", "days", "date"],
+      "enumOptions": [
+        { "value": "off", "label": "Off" },
+        { "value": "days", "label": "Minimum age" },
+        { "value": "date", "label": "Fixed cutoff date" }
+      ],
+      "default": "off"
+    },
+    "releaseDays": {
+      "type": "integer",
+      "title": "Minimum age in days",
+      "description": "Only offer releases at least this many full 24-hour periods old.",
+      "minimum": 1,
+      "maximum": 36500,
+      "default": 7,
+      "when": { "key": "releasePolicy", "equals": "days" }
+    },
+    "releaseDate": {
+      "type": "string",
+      "title": "Include releases through (UTC)",
+      "description": "Enter YYYY-MM-DD. Includes the entire selected day.",
+      "default": "",
+      "when": { "key": "releasePolicy", "equals": "date" }
+    }
+  }
+}

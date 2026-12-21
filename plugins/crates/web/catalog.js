@@ -44,7 +44,11 @@ function catalog(data, results, updates, scope, query) {
   const updateSpecs = new Set();
   for (const row of updates) {
     if (byScope(row) && direct.has(key(row))) {
-      direct.get(key(row)).latest = row.latest;
+      const entry = direct.get(key(row));
+      entry.latest = row.latest;
+      const published = Date.parse(row.installedAt);
+      if (Number.isFinite(published) && published < (entry.oldest ?? Infinity))
+        entry.oldest = published;
       updateSpecs.add(row.name + "@" + row.version);
     }
   }
@@ -69,7 +73,10 @@ function catalog(data, results, updates, scope, query) {
   return {
     updateSpecs: [...updateSpecs],
     installed: Array.from(direct.values()).sort(
-      (a, b) => Number(!!b.latest) - Number(!!a.latest) || alphabetical(a, b),
+      (a, b) =>
+        Number(!!b.latest) - Number(!!a.latest) ||
+        (a.oldest ?? Infinity) - (b.oldest ?? Infinity) ||
+        alphabetical(a, b),
     ),
     available: results.filter(
       (r) => !installedNames.has(r.name) && matches(r.name),

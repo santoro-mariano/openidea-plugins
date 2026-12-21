@@ -30,3 +30,7 @@ name = "openidea-board-helper"
 release = true
 git_release_enable = false
 changelog_update = false
+
+[[package]]
+name = "rust-profiler"
+release = true

@@ -30,6 +30,7 @@ pub struct Search {
 }
 
 pub fn search(search: Search) -> Outcome<Value> {
+    let policy = Cooldown::read()?;
     let Search {
         query,
         cursor,
@@ -101,12 +102,29 @@ pub fn search(search: Search) -> Outcome<Value> {
     let results = candidates
         .into_iter()
         .map(|(c, version)| {
-            json!({"name": c["id"], "description": c["description"], "version": version})
+            let mut row =
+                json!({"name": c["id"], "description": c["description"], "version": version});
+            if policy.as_ref().is_some_and(|p| !p.allows(&c["updated_at"])) {
+                row["checkDate"] = json!(true);
+            }
+            row
         })
         .collect::<Vec<_>>();
     Ok(json!({"results":results,"nextCursor":next_cursor}))
 }
+fn publisher(account: &Value) -> Option<String> {
+    let name = account["name"].as_str().and_then(display_name);
+    let login = account["login"].as_str().and_then(display_name);
+    match (name, login) {
+        (Some(n), Some(l)) if !n.eq_ignore_ascii_case(l) => Some(format!("{n} (@{l})")),
+        (_, Some(l)) => Some(format!("@{l}")),
+        (Some(n), None) => Some(n.to_owned()),
+        _ => None,
+    }
+}
+
 pub fn details(name: &str, versions_only: bool) -> Outcome<Value> {
+    let policy = Cooldown::read()?;
     let suffix = if versions_only { "/versions" } else { "" };
     let data = api(&format!("/{name}{suffix}"))?;
     let mut versions = vec![];
@@ -115,10 +133,17 @@ pub fn details(name: &str, versions_only: bool) -> Outcome<Value> {
         .filter(|v| v["yanked"] == false)
     {
         let features = v["features"].as_object().ok_or("Missing features")?;
-        versions.push(json!({"version":v["num"],"license":v["license"],
+        let mut version = json!({"version":v["num"],"license":v["license"],
             "publishedAt":v["created_at"],"downloads":v["downloads"],
             "features":features.keys().collect::<BTreeSet<_>>(),
-            "defaults":features.get("default").unwrap_or(&json!([]))}));
+            "defaults":features.get("default").unwrap_or(&json!([]))});
+        if let Some(name) = publisher(&v["published_by"]) {
+            version["publishedBy"] = json!(name);
+        }
+        if policy.as_ref().is_some_and(|p| !p.allows(&v["created_at"])) {
+            version["excluded"] = json!(true);
+        }
+        versions.push(version);
     }
     if versions_only {
         return Ok(json!({"details":{"name":name,"versions":versions}}));
@@ -136,6 +161,7 @@ pub fn details(name: &str, versions_only: bool) -> Outcome<Value> {
     )
 }
 pub fn updates(info: &Workspace) -> Outcome<Value> {
+    let policy = Cooldown::read()?;
     let names = info
         .candidates()
         .map(|d| &d.name)
@@ -154,20 +180,80 @@ pub fn updates(info: &Workspace) -> Outcome<Value> {
                 && let Ok(version) = Version::parse(v)
                 && version.pre.is_empty()
             {
-                latest.insert(name.to_owned(), version);
+                let check = policy.as_ref().is_some_and(|p| !p.allows(&c["updated_at"]));
+                latest.insert(name.to_owned(), (version, check));
             }
         }
     }
     let mut updates = vec![];
     for d in info.candidates() {
-        if let Some(v) = latest.get(&d.name)
+        if let Some((v, check)) = latest.get(&d.name)
             && let Ok(current) = Version::parse(&d.version)
             && v.cmp_precedence(&current).is_gt()
         {
             let mut row = json!(d);
             row["latest"] = json!(v.to_string());
+            if *check {
+                row["checkDate"] = json!(true);
+            }
             updates.push(row);
         }
     }
     Ok(json!({"updates":updates}))
+}
+
+pub fn eligible(name: &str, current: &Value) -> Outcome<Value> {
+    let policy = Cooldown::read()?;
+    let installed = current
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<BTreeSet<_>>();
+    let mut dates = BTreeMap::new();
+    let data = api(&format!("/{name}/versions"))?;
+    let mut stable = None;
+    let mut prerelease = None;
+    for release in list(&data, "versions")? {
+        if let Some(num) = release["num"].as_str()
+            && installed.contains(num)
+            && let Some(date) = release["created_at"].as_str()
+            && chrono::DateTime::parse_from_rfc3339(date).is_ok()
+        {
+            dates.insert(num, date);
+        }
+        if release["yanked"] != false
+            || policy
+                .as_ref()
+                .is_none_or(|p| !p.allows(&release["created_at"]))
+        {
+            continue;
+        }
+        let Some(v) = release["num"].as_str().and_then(|v| Version::parse(v).ok()) else {
+            continue;
+        };
+        let best = if v.pre.is_empty() {
+            &mut stable
+        } else {
+            &mut prerelease
+        };
+        if best
+            .as_ref()
+            .is_none_or(|old| v.cmp_precedence(old).is_gt())
+        {
+            *best = Some(v);
+        }
+    }
+    let newer = installed
+        .into_iter()
+        .filter(|v| {
+            stable
+                .as_ref()
+                .is_some_and(|s| Version::parse(v).is_ok_and(|old| s.cmp_precedence(&old).is_gt()))
+        })
+        .collect::<Vec<_>>();
+    Ok(
+        json!({"eligible":{"name":name,"dates":dates,"version":stable.as_ref().or(prerelease.as_ref()).map(ToString::to_string),
+        "stable":stable.as_ref().map(ToString::to_string),"newerThan":newer}}),
+    )
 }

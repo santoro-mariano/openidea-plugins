@@ -11,10 +11,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- *(board-console)* bundle the helper and preview upload targets
+- On Linux x86-64, use **Install helper** to set up the bundled Board Console helper.
+- Preview upload targets from your project before the helper is available.
 
 ## [0.1.0](https://github.com/santoro-mariano/openidea-plugins/releases/tag/electronics-toolkit-v0.1.0) - 2026-12-20
 
 ### Added
 
-- *(plugins)* add Rust Crate Manager and Board Console
+- Upload firmware and monitor serial output from the Board Console panel.

@@ -38,6 +38,8 @@ struct Package {
     name: String,
     version: String,
     manifest_path: String,
+    #[serde(default)]
+    authors: Vec<String>,
     source: Option<String>,
     dependencies: Vec<Spec>,
 }
@@ -92,6 +94,7 @@ pub struct Workspace {
     pub has_workspace: bool,
     workspace_versions: BTreeMap<String, Option<String>>,
     transitive: Vec<Value>,
+    authors: BTreeMap<String, Vec<String>>,
     resolved: bool,
     #[serde(skip)]
     pub files: BTreeMap<String, String>,
@@ -204,7 +207,73 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
     Ok(locked)
 }
 
+fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {
+    let mut authors = BTreeMap::new();
+    for package in packages {
+        let source = match package.source.as_deref() {
+            Some(REGISTRY) => "registry",
+            Some(_) if git(&package.source) => "git",
+            _ => "local",
+        };
+        let key = format!("{source}:{}@{}", package.name, package.version);
+        let mut seen = BTreeSet::new();
+        let names = package
+            .authors
+            .iter()
+            .filter_map(|raw| display_name(raw))
+            .filter(|name| seen.insert(*name))
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        authors
+            .entry(key)
+            .and_modify(|previous: &mut Vec<String>| {
+                if *previous != names {
+                    previous.clear();
+                }
+            })
+            .or_insert(names);
+    }
+    authors.retain(|_, names| !names.is_empty());
+    authors
+}
+
 impl Workspace {
+    pub fn audit(&self, project: &host::Project) -> Option<BTreeMap<String, Vec<String>>> {
+        let lock = self.files.get(LOCK)?;
+        let cmd = host::Command::new("cargo").args([
+            "audit",
+            "--no-fetch",
+            "--no-yanked",
+            "--json",
+            "--file",
+            "-",
+        ]);
+        let output = host::run_captured(&cmd, Some(project), Some(lock), None).ok()?;
+        let report: Value = serde_json::from_str(&output.stdout).ok()?;
+        let findings = report["vulnerabilities"]["list"].as_array()?;
+        if report["vulnerabilities"]["count"].as_u64()? != findings.len() as u64
+            || !(output.status == Some(0) || output.status == Some(1) && !findings.is_empty())
+        {
+            return None;
+        }
+        let mut audit = BTreeMap::<String, Vec<String>>::new();
+        for finding in findings {
+            let package = &finding["package"];
+            if package["source"] != REGISTRY {
+                continue;
+            }
+            let name = package["name"].as_str()?;
+            let version = package["version"].as_str()?;
+            let id = finding["advisory"]["id"].as_str()?;
+            let title = finding["advisory"]["title"].as_str()?;
+            audit
+                .entry(format!("{name}@{version}"))
+                .or_default()
+                .push(format!("{id} · {title}"));
+        }
+        Some(audit)
+    }
+
     pub fn candidates(&self) -> impl Iterator<Item = &Dependency> {
         self.deps
             .iter()
@@ -328,6 +397,7 @@ impl Workspace {
             members,
             deps,
             transitive,
+            authors: package_authors(&meta.packages),
             files,
             root: project_root,
             resolved: !nodes.is_empty(),
@@ -359,7 +429,7 @@ impl Workspace {
             if d.shared && d.key == key {
                 inheritors.insert(d.member.clone());
                 if !d.version.is_empty() {
-                    versions.insert(d.version.as_str());
+                    versions.extend(d.version.split(", "));
                 }
                 if d.optional || d.kind != "normal" || d.target.is_some() {
                     protected.insert(d.member.clone(), "Edit in manifest");

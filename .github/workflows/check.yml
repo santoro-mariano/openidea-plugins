@@ -41,6 +41,7 @@ jobs:
             target/electronics.oiplugin
             target/release/openidea-board-helper
             target/crates.oiplugin
+            target/profiler.oiplugin
           if-no-files-found: error
 
   release:

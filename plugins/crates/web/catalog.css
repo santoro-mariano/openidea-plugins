@@ -167,6 +167,22 @@ details > .item[aria-pressed="true"],
     pointer-events: none;
   }
 }
+#auditStatus {
+  margin-inline-start: auto;
+  color: var(--dim);
+}
+.item .advisory {
+  flex: none;
+  display: grid;
+  place-items: center;
+  width: 1.2em;
+  height: 1.2em;
+  font-weight: 700;
+  line-height: 1;
+  border-radius: 50%;
+  background: light-dark(#a02a29, #ff9992);
+  color: light-dark(white, #301110);
+}
 .item strong {
   font-weight: 500;
   overflow: hidden;
@@ -528,6 +544,7 @@ input[type="checkbox"] {
   margin: 0 0 7px 21px;
 }
 #included:empty,
+#resolvedVersion:empty,
 #installed:empty {
   display: none;
 }
@@ -717,11 +734,13 @@ dt {
 dd {
   margin: 0;
 }
+#resolvedVersion,
 #installed {
   font-size: 0.94em;
   color: var(--dim);
   font-variant-numeric: tabular-nums;
 }
+#resolvedVersion,
 #installed.installedPill,
 #installed.declaredPill {
   padding: 1px 8px;
@@ -733,6 +752,7 @@ dd {
   background: light-dark(#eaf2ff, #528fff20);
   border: 1px solid light-dark(#bfd6f9, #669fff48);
 }
+#resolvedVersion,
 #installed.installedPill {
   color: light-dark(#17653b, #89dfac);
   background: light-dark(#e5f6eb, #45c57a1c);

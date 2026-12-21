@@ -6,7 +6,8 @@ pio: check-versions
 	cargo build --locked --release --target wasm32-wasip2 -p pio-assembly
 	mkdir -p plugins/pio/dist
 	cp target/wasm32-wasip2/release/pio_assembly.wasm plugins/pio/dist/plugin.wasm
-	cd plugins/pio && zip -q - plugin.toml NOTICE languages/pio.toml icons/*.svg dist/plugin.wasm > ../../target/pio.oiplugin
+	python3 tools/releases.py --whats-new plugins/pio
+	cd plugins/pio && zip -q - plugin.toml NOTICE languages/pio.toml icons/*.svg dist/plugin.wasm dist/whats-new.md > ../../target/pio.oiplugin
 	zip -q -j target/pio.oiplugin LICENSE
 	unzip -p target/pio.oiplugin LICENSE | cmp LICENSE -
 	unzip -p target/pio.oiplugin NOTICE | cmp plugins/pio/NOTICE -
@@ -40,17 +41,26 @@ board-helper:
 electronics: board-helper
 electronics: export BOARD_HELPER_LINUX_X64 := $(CURDIR)/target/release/openidea-board-helper
 
-panels: electronics crates
+panels: electronics crates profiler
 
 electronics: package = electronics-toolkit
 crates: package = rust-crate-manager
-crates: panel_assets = web/cargo.png web/git.png NOTICE
+crates: panel_assets = settings.schema.json web/cargo.png web/git.png NOTICE
 
-electronics crates: check-versions
-	cargo build --locked --release --target wasm32-wasip2 -p $(package)
+profiler: package = rust-profiler
+profiler: export PROFILER_LINUX_X64 := $(CURDIR)/target/release/openidea-rust-profiler
+.PHONY: profiler profiler-helper
+profiler: profiler-helper
+profiler-helper:
+	@test "$$(uname -sm)" = "Linux x86_64" || { echo "Rust Profiler requires Linux x86-64"; exit 1; }
+	cargo build --locked --release -p rust-profiler --bin openidea-rust-profiler
+
+electronics crates profiler: check-versions
+	cargo build --locked --release --target wasm32-wasip2 --lib -p $(package)
 	mkdir -p plugins/$@/dist
 	cp target/wasm32-wasip2/release/$(subst -,_,$(package)).wasm plugins/$@/dist/plugin.wasm
-	cp tools/panel/panel.css tools/panel/bridge.js plugins/$@/web/
-	cd plugins/$@ && zip -q - plugin.toml *.svg web/*.html web/*.css web/*.js $(panel_assets) dist/plugin.wasm > ../../target/$@.oiplugin
+	cp tools/panel/panel.css $(if $(filter-out profiler,$@),tools/panel/bridge.js) plugins/$@/web/
+	python3 tools/releases.py --whats-new plugins/$@
+	cd plugins/$@ && zip -q - plugin.toml *.svg web/*.html web/*.css web/*.js $(panel_assets) dist/plugin.wasm dist/whats-new.md > ../../target/$@.oiplugin
 	zip -q -j target/$@.oiplugin LICENSE
 	unzip -t target/$@.oiplugin

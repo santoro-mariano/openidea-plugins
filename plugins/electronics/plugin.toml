@@ -4,6 +4,7 @@ version = "0.1.1"
 description = "Monitors USB serial ports and uploads firmware using picotool, espflash, Arduino CLI, PlatformIO or dfu-util."
 authors = ["Mariano Santoro"]
 license = "MIT"
+change-notes-file = "dist/whats-new.md"
 categories = ["tools"]
 icon = "icon.svg"
 engines.openidea = "^1.24"

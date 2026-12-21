@@ -7,7 +7,7 @@ function panel() {
   const elements = new Map(),
     timers = new Map(),
     sent = [];
-  elements.set("query", new EventTarget());
+  elements.set("query", Object.assign(new EventTarget(), { value: "" }));
   const $ = (id) => {
     if (!elements.has(id))
       elements.set(id, {
@@ -61,6 +61,7 @@ function panel() {
     type,
     flush,
     sent,
+    ctx,
     report: ctx.report,
     results: () => runInNewContext("results.length", ctx),
   };
@@ -142,7 +143,7 @@ function renderPanel() {
     },
   });
   const elements = new Map();
-  elements.set("query", new EventTarget());
+  elements.set("query", Object.assign(new EventTarget(), { value: "" }));
   const $ = (id) => {
     if (!elements.has(id)) elements.set(id, element(id));
     return elements.get(id);
@@ -195,7 +196,7 @@ test("row shortcuts preview the clicked dependency without selecting it", () => 
     assert.equal(select.children[0].textContent, row.key);
     assert.equal(update.tag, "button");
     assert.equal(current.tag, "small");
-    assert.equal(current.textContent, root ? dep.req : dep.version);
+    assert.equal(current.textContent, dep.version);
     assert.match(update["aria-label"], /Update .*1\.1\.0/);
     assert.match(remove["aria-label"], /Remove /);
     update.onclick();
@@ -914,4 +915,188 @@ test("download totals survive cache refresh and selected counts track the versio
   ctx.choose({ name: "local", registry: false });
   assert.equal($("downloadLine").hidden, true);
   assert.equal($("downloadInfo").hidden, true);
+});
+
+test("Info keeps declared authors separate from publishers across versions and sources", () => {
+  const { ctx, $, finish } = detailsPanel();
+  runInNewContext(
+    'data.authors = {"registry:moon@1.0.0":["Alice","Bob"],"local:moon@1.0.0":["Local team"]}',
+    ctx,
+  );
+  const row = { name: "moon", version: "1.0.0" };
+  ctx.choose(row);
+  const versions = [
+    { version: "1.0.0", features: [], publishedBy: "@release-bot" },
+    { version: "0.9.0", features: [] },
+  ];
+  finish({ details: { ...row, versions } });
+  assert.equal($("authors").textContent, "Alice, Bob");
+  assert.equal($("publishedBy").textContent, "@release-bot");
+  $("versionList").children[1].click();
+  assert.equal($("authorsLabel").hidden, true);
+  assert.equal($("publishedByLabel").hidden, true);
+  assert.equal($("publishedBy").textContent, "");
+  ctx.choose({ ...row, registry: false });
+  assert.equal($("authors").textContent, "Local team");
+  assert.equal($("publishedBy").hidden, true);
+  ctx.choose({ name: "unknown", registry: false });
+  assert.equal($("authors").hidden, true);
+});
+
+test("crate rows keep publisher attribution in Info only", () => {
+  const { ctx, finish } = detailsPanel();
+  const row = { name: "moon", version: "1.0.0" };
+  ctx.choose(row);
+  finish({
+    details: {
+      ...row,
+      versions: [
+        {
+          ...row,
+          features: [],
+          publishedBy: "@alice",
+          publisherLogin: "alice",
+        },
+      ],
+    },
+  });
+  const cached = ctx.crateItem(row);
+  assert.equal(cached.children[0].children.length, 0);
+  const fresh = ctx.crateItem({ name: "sun", version: "2.0.0" });
+  assert.equal(fresh.dataset.publisherKey, undefined);
+});
+
+test("cooldown preserves the current version and disables batch updates", () => {
+  const { ctx, $ } = detailsPanel();
+  runInNewContext(
+    'data.cooldown="7 days"; selection={name:"sample",refs:[{name:"sample",registry:true,version:"2.0.0"}]}',
+    ctx,
+  );
+  ctx.showVersions(
+    {
+      versions: [
+        { version: "3.0.0", excluded: true },
+        { version: "2.0.0", excluded: true },
+        { version: "1.0.0" },
+      ],
+    },
+    "3.0.0",
+  );
+  assert.equal($("versionList").children.length, 2);
+  assert.equal($("version").value, "2.0.0");
+  const group = ctx.group("Installed", [], "", ["sample@2.0.0"]);
+  assert.equal(group.children[0].children[1].disabled, true);
+});
+
+test("unchecked latest versions stay hidden until a matching fallback arrives", () => {
+  const { ctx } = panel();
+  runInNewContext(
+    'results=[{name:"demo",version:"3.0.0",checkDate:true}]; updates=[{name:"demo",version:"1.0.0",latest:"3.0.0",checkDate:true}]',
+    ctx,
+  );
+  assert.equal(ctx.checkedRows(runInNewContext("results", ctx)).length, 0);
+  ctx.report({
+    eligible: {
+      name: "demo",
+      version: "2.0.0",
+      stable: "2.0.0",
+      newerThan: ["1.0.0"],
+    },
+  });
+  assert.equal(runInNewContext("results[0].version", ctx), "2.0.0");
+  assert.equal(runInNewContext("updates[0].latest", ctx), "2.0.0");
+});
+
+test("release date checks leave row actions enabled and yield to queued searches", () => {
+  const { ctx, sent, report } = panel();
+  runInNewContext(
+    'data.cooldown="7 days"; resultsQuery=""; results=[{name:"demo",version:"3.0.0",checkDate:true}]',
+    ctx,
+  );
+  ctx.$("query").value = "";
+  ctx.checkDates();
+  assert.equal(sent[0][0], "eligible");
+  assert.equal(ctx.rowActionsLocked(), false);
+  ctx.enqueue("search", { query: "moon" });
+  assert.equal(sent.length, 1);
+  report({
+    eligible: { name: "demo", version: null, stable: null, newerThan: [] },
+  });
+  report({ done: true });
+  assert.equal(sent[1][0], "search");
+  assert.equal(runInNewContext("results.length", ctx), 0);
+});
+
+test("workspace list shows the resolved release and keeps all locked versions outside cooldown", () => {
+  const { ctx, $ } = detailsPanel();
+  $("scope").value = ":workspace";
+  const row = {
+    name: "demo",
+    key: "demo",
+    refs: [
+      {
+        name: "demo",
+        registry: true,
+        req: "^2",
+        version: "2.1.0, 2.2.0",
+        shared: true,
+      },
+    ],
+  };
+  ctx.row = row;
+  runInNewContext('data.cooldown="7 days"; selection=row', ctx);
+  const item = ctx.crateItem(row).children[0];
+  assert.equal(item.children.at(-1).textContent, "2.1.0, 2.2.0");
+  ctx.showVersions(
+    {
+      versions: ["3.0.0", "2.2.0", "2.1.0"].map((version) => ({
+        version,
+        excluded: true,
+      })),
+    },
+    "3.0.0",
+  );
+  assert.equal($("versionList").children.length, 2);
+  assert.equal($("version").value, "2.2.0");
+});
+
+test("offline audit flags only exact installed registry releases", () => {
+  const { ctx } = renderPanel();
+  runInNewContext(
+    'data.audit={"time@1.0.0":["RUSTSEC-2020-0071 · advisory"]}',
+    ctx,
+  );
+  const row = {
+    name: "time",
+    parents: ["parent"],
+    registry: true,
+    version: "1.0.0",
+  };
+  const hit = ctx.crateItem(row);
+  assert.match(hit.title, /RUSTSEC-2020-0071/);
+  assert.ok(hit.children.some((child) => child.textContent === "!"));
+  for (const other of [
+    { ...row, registry: false },
+    { ...row, version: "2.0.0" },
+    { name: "time", version: "1.0.0" },
+  ])
+    assert.doesNotMatch(ctx.crateItem(other).title, /RUSTSEC/);
+});
+
+test("age lookup runs without a cooldown and leaves the existing update visible", () => {
+  const { ctx, sent, report } = panel();
+  runInNewContext(
+    'updates=[{name:"demo",version:"1.0.0",latest:"2.0.0"}]',
+    ctx,
+  );
+  ctx.checkDates();
+  assert.equal(sent[0]?.[0], "eligible");
+  report({
+    eligible: { name: "demo", dates: { "1.0.0": "2020-04-01T00:00:00Z" } },
+  });
+  assert.equal(
+    runInNewContext("updates[0].installedAt", ctx),
+    "2020-04-01T00:00:00Z",
+  );
+  assert.equal(runInNewContext("updates[0].latest", ctx), "2.0.0");
 });

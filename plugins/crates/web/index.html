@@ -104,6 +104,7 @@
                 </svg>
                 <span id="downloadCount"></span>
               </small>
+              <span id="resolvedVersion"></span>
               <span id="installed"></span>
               <small id="licenseLine" hidden>
                 <svg
@@ -290,6 +291,10 @@
               hidden
             >
               <dl id="downloadInfo" hidden>
+                <dt id="authorsLabel" hidden>Authors</dt>
+                <dd id="authors" hidden></dd>
+                <dt id="publishedByLabel" hidden>Published by</dt>
+                <dd id="publishedBy" hidden></dd>
                 <dt id="totalDownloadsLabel">Total downloads</dt>
                 <dd id="totalDownloads"></dd>
                 <dt id="versionDownloadsLabel"></dt>
@@ -303,7 +308,9 @@
       </section>
     </main>
     <footer>
+      <span id="cooldown" hidden title="Release cooldown · Configure in Settings › Plugins › Rust Crate Manager"></span>
       <span id="status" role="status">Reading Cargo workspace…</span>
+      <small id="auditStatus"></small>
     </footer>
     <div id="versionList" role="listbox" popover="auto" aria-label="Versions"></div>
     <div

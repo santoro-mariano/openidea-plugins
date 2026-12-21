@@ -7,6 +7,7 @@ type Files = BTreeMap<String, String>;
 #[derive(Default)]
 pub struct Plan {
     token: String,
+    batch: bool,
     root: String,
     before: Files,
     edits: Files,
@@ -62,11 +63,16 @@ fn diff(before: &Files, after: &Files) -> String {
 
 pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(Plan, Value)> {
     let req: Request = serde_json::from_value(msg).map_err(|e| e.to_string())?;
+    let batch = req.action == "updateAll";
+    if batch && Cooldown::read()?.is_some() {
+        return Err("Update all is disabled during a release cooldown.".into());
+    }
     let info = Workspace::load(project)?;
     for (path, text) in &info.files {
         check_saved(project, path, text)?;
     }
     let mut plan = Plan {
+        batch,
         token: format!("{sequence:032x}"),
         ..Default::default()
     };
@@ -452,6 +458,9 @@ impl Plan {
     }
 
     pub fn apply(self, project: &host::Project, token: &Value) -> Outcome<Value> {
+        if self.batch && Cooldown::read()?.is_some() {
+            return Err("Update all is disabled during a release cooldown.".into());
+        }
         if token != &self.token || project.root().map_err(explain)? != self.root {
             return Err("Preview the changes again.".into());
         }
