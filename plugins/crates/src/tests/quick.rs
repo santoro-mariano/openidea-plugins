@@ -428,6 +428,7 @@ fn a_requirement_admits_one_line_or_more() {
         ("0.0", "0.0.3", false),
         ("0.*", "0.3.0", false),
         ("~0", "0.3.0", false),
+        (">=0.3, <0.5", "0.3.0", false),
         // It admits 0.0.4, which is another line.
         ("~0.0.3", "0.0.3", false),
         ("*", "1.0.0", false),
@@ -442,6 +443,7 @@ fn a_requirement_admits_one_line_or_more() {
         (">=1.0.0-rc.1, <2", "1.0.0", false),
         ("one", "1.0.0", false),
         ("^1", "2.0.0", false),
+        ("^1", "3.0.0", false),
         (max.as_str(), &max[1..], false),
     ] {
         let version = version.parse().unwrap();
