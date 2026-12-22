@@ -33,13 +33,16 @@ function preview(remove, destination = "member") {
   if (!remove && $("primary").disabled) return;
   if (remove && (!current() || busy || (atRoot() && memberChanges.size)))
     return;
-  previewDependency(selection, current(), remove, {
+  const dep = current();
+  const defaults = $("defaults").checked;
+  previewDependency(selection, dep, remove, {
     destination: atRoot() ? "root" : destination,
     kind: $("kind").value,
     members: checked("members"),
     version: $("version").value,
     features: checked("features"),
-    defaults: $("defaults").checked,
+    // The other selected members may differ from the one shown.
+    defaults: dep && dep.defaults === defaults ? undefined : defaults,
   });
 }
 function previewDependency(row, dep, remove, fields) {
@@ -67,6 +70,14 @@ function previewDependency(row, dep, remove, fields) {
           features: [],
         }
       : undefined;
+  // The workspace change carries no features, so the footer says what it drops.
+  changeNote = "";
+  const chosen =
+    fields.features?.some((name) => !dep?.features?.includes(name)) ||
+    (fields.defaults ?? dep?.defaults) !== dep?.defaults;
+  droppedChoices = chosen
+    ? "Feature choices were not applied. Choose them again."
+    : "";
   changeText =
     row.name +
     (!dep ? " added" : changing ? " updated to " + version : " updated");
@@ -196,13 +207,16 @@ function report(msg) {
   if (msg.sharedRequirement && workspaceChange) {
     enqueue("preview", workspaceChange, true);
     workspaceChange = undefined;
+    changeNote = droppedChoices;
     return;
   }
   if (msg.preview) {
     applied = {
       quick: msg.quick === true,
       text: msg.quick === true ? changeText : "Changes applied",
+      note: changeNote,
     };
+    changeNote = "";
     if (applied.quick) enqueue("apply", { token: msg.token }, true);
     else {
       review = msg;
@@ -211,12 +225,10 @@ function report(msg) {
     }
   }
   if (msg.diff && !msg.error && !msg.undone && applied) {
-    const text = [applied.text, msg.moves]
-      .filter(Boolean)
-      .map((part) => part.replace(/\.$/, ""))
-      .join(". ");
+    const parts = [applied.text, msg.moves, applied.note].filter(Boolean);
+    const text = parts.map((part) => part.replace(/\.$/, "")).join(". ");
     if (msg.unchanged) showChange("Nothing changed", "", false);
-    else showChange(msg.moves ? text + "." : text, msg.undo);
+    else showChange(parts.length > 1 ? text + "." : text, msg.undo);
   }
   if (msg.undone) showChange("");
   // A one-click change and Undo keep the list where it was. A failure shows its diff.
@@ -257,6 +269,7 @@ function report(msg) {
       list();
     }
   } else if (msg.error) {
+    changeNote = "";
     warning = msg.error;
     statusLine(warning, true);
   }

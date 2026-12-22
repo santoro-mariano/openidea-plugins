@@ -330,12 +330,12 @@ function oneClick() {
     ctx.report(msg);
     ctx.report({ done: true });
   };
-  const change = (dep = {}, version = "1.1.0") => {
+  const change = (dep = {}, version = "1.1.0", fields = {}) => {
     ctx.previewDependency(
       { name: "time" },
       { name: "time", version: "1.0.0", ...dep },
       false,
-      { destination: "member", members: ["app"], version },
+      { destination: "member", members: ["app"], version, ...fields },
     );
   };
   const ops = () => sent.map((item) => item.op ?? item);
@@ -453,6 +453,86 @@ test("an inherited update past the requirement previews the workspace change", (
   assert.equal(ops().at(-1), "review:open");
   assert.equal($("scope").value, "app");
   ctx.reviewMessage("review:closed");
+});
+
+test("the default features choice is sent only when the user changed it", () => {
+  const { ctx, $, sent } = renderPanel();
+  ctx.request = (op, fields) => sent.push(JSON.parse(JSON.stringify(fields)));
+  $("scope").value = "";
+  $("kind").value = "normal";
+  $("version").value = "1.1.0";
+  $("members").querySelectorAll = () => [{ value: "app" }];
+  for (const [refs, checked, expected] of [
+    [[{ defaults: true }], true, undefined],
+    [[{ defaults: true }], false, false],
+    [[{ defaults: false }], false, undefined],
+    [[{ defaults: false }], true, true],
+    [undefined, true, true],
+    [undefined, false, false],
+  ]) {
+    ctx.row = {
+      name: "time",
+      refs: refs?.map((dep) => ({
+        member: "app",
+        kind: "normal",
+        version: "1.0.0",
+        ...dep,
+      })),
+    };
+    $("defaults").checked = checked;
+    $("primary").disabled = false;
+    runInNewContext("selection = row", ctx);
+    ctx.preview(false);
+    assert.equal(sent.at(-1).defaults, expected, JSON.stringify(refs));
+  }
+});
+
+test("features of an inherited dependency can change with its version", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "app";
+  $("kind").value = "normal";
+  $("version").value = "1.1.0";
+  $("members").querySelectorAll = () => [{ value: "app" }];
+  $("installed").classList = { toggle() {} };
+  runInNewContext(
+    'showSourceIcon = filterFlags = () => {}; versions = [{version:"1.1.0"}]; selection={name:"time",refs:[{member:"app", kind:"normal", shared:true, version:"1.0.0", features:[]}]}; controls()',
+    ctx,
+  );
+  assert.equal($("featureBox").disabled, false);
+});
+
+test("a member change that keeps its feature choices adds no sentence", () => {
+  const { $, reply, change } = oneClick();
+  const dep = { shared: true, features: [], defaults: true };
+  change(dep, "1.1.0", { features: ["late"] });
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({ diff: "d", error: null, moves: "", undo: "" });
+  assert.equal($("lastText").textContent, "time updated to 1.1.0");
+});
+
+test("the workspace change says when it leaves feature choices out", () => {
+  const lost = "Feature choices were not applied. Choose them again.";
+  for (const [fields, note] of [
+    [{ features: ["late"] }, true],
+    [{ features: [], defaults: false }, true],
+    [{ features: [] }, false],
+    // The row's arrow sends what the entry has.
+    [{ features: ["std"], defaults: true }, false],
+  ]) {
+    for (const quick of [true, false]) {
+      const { ctx, $, reply, change } = oneClick();
+      const dep = { shared: true, features: ["std"], defaults: true };
+      change(dep, "2.0.0", fields);
+      reply({ error: "refused", sharedRequirement: true });
+      reply({ preview: "diff", token: "a", quick });
+      if (!quick) ctx.reviewMessage("review:apply:a");
+      reply({ diff: "d", error: null, moves: "Also moves time.", undo: "" });
+      const text =
+        (quick ? "time updated to 2.0.0" : "Changes applied") +
+        ". Also moves time.";
+      assert.equal($("lastText").textContent, note ? text + " " + lost : text);
+    }
+  }
 });
 
 test("a member's own entry is never turned into a workspace change", () => {

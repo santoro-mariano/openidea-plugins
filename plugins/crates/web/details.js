@@ -291,7 +291,6 @@ function controls() {
     return;
   }
   const action = primaryAction(dep, version);
-  const sharedUpdate = dep?.shared && version !== dep.version;
   const local = dep?.registry === false || selection.registry === false;
   const locked = !!busy || !checked("members").length;
   $("primary").textContent = action;
@@ -316,7 +315,7 @@ function controls() {
 
   $("remove").disabled = locked || !!dep?.target;
   $("featureBox").hidden = local || !versions.length;
-  $("featureBox").disabled = unavailable || !!sharedUpdate;
+  $("featureBox").disabled = unavailable;
   const edit = $("editInstalled");
   edit.hidden = !canEditInstalled(dep, version, versions);
   if (!edit.hidden) {

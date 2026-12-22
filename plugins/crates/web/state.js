@@ -20,6 +20,8 @@ const collapsed = new Set(["Transitive"]);
 const memberChanges = new Map();
 // What the footer says once the change being previewed is applied.
 let changeText = "",
+  changeNote = "",
+  droppedChoices = "",
   workspaceChange,
   applied,
   reselect;

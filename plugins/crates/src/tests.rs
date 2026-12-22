@@ -357,6 +357,7 @@ fn batch_and_single_update_dry_runs() {
 #[test]
 fn individual_actions_validate_and_preview() {
     let h = fixture();
+    h.add_file("a/Cargo.toml", "[dependencies]\nsample = '1'\n");
     let mut p = Panel::default();
     let mut msg = json!({"action":"add","members":["a"],"name":"sample","kind":"normal","features":["std"],"defaults":false});
     preview(&h, &mut p, msg.clone()).unwrap();
@@ -576,14 +577,7 @@ fn direct_upgrade_keeps_pin_policy() {
         preview(&h,&mut Panel::default(),json!({"action":"upgrade","name":"sample","version":"2.0.0","kind":"normal","members":["a"]})).unwrap();
         assert_eq!(
             h.process_runs().last().unwrap().args,
-            [
-                "add",
-                expected,
-                "--default-features",
-                "-p",
-                "a",
-                "--dry-run"
-            ]
+            ["add", expected, "-p", "a", "--dry-run"]
         );
     }
 }

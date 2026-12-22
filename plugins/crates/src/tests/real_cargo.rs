@@ -281,6 +281,24 @@ impl Fixture {
         let version = entry.as_str().or_else(|| entry["version"].as_str());
         version.unwrap().to_owned()
     }
+    /// The features one member's `[dependencies]` entry names, and its `default-features`.
+    fn choices(&self, member: &str) -> (Vec<String>, Option<bool>) {
+        let doc = workspace::parse(&disk(&self.host, &format!("{member}/Cargo.toml"))).unwrap();
+        let entry = &doc["dependencies"]["sample"];
+        let names = entry.get("features").and_then(|f| f.as_array());
+        (
+            names
+                .into_iter()
+                .flatten()
+                .map(|f| f.as_str().unwrap().to_owned())
+                .collect(),
+            entry.get("default-features").and_then(|v| v.as_bool()),
+        )
+    }
+    fn inherits(&self, member: &str) -> bool {
+        let doc = workspace::parse(&disk(&self.host, &format!("{member}/Cargo.toml"))).unwrap();
+        workspace::inherits(&doc["dependencies"]["sample"])
+    }
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
         self.versions("sample")
@@ -415,8 +433,8 @@ fn real_cargo_failure_restores_every_file() {
     assert_eq!(
         reports,
         [
-            "cargo add sample@2.0.0 --default-features -p a",
-            "cargo add sample@2.0.0 --default-features -p b",
+            "cargo add sample@2.0.0 -p a",
+            "cargo add sample@2.0.0 -p b",
             "Restoring files",
             "Restoring Cargo.lock",
             "Restoring a/Cargo.toml",
@@ -1059,6 +1077,206 @@ fn real_cargo_leaves_other_entries_out_of_the_review() {
         let summary = plan["summary"].as_str().unwrap();
         assert!(!summary.contains("Also updates"), "{case}: {summary}");
         assert!(!summary.contains("stays as it is"), "{case}: {summary}");
+    }
+}
+
+/// A change of `members` with feature choices. An empty version keeps the installed one.
+fn choose(
+    action: &str,
+    members: &[&str],
+    version: &str,
+    features: &[&str],
+    defaults: Option<bool>,
+) -> Value {
+    let mut msg = member(action, members, version);
+    msg["features"] = json!(features);
+    if let Some(on) = defaults {
+        msg["defaults"] = json!(on);
+    }
+    msg
+}
+
+#[test]
+fn real_cargo_keeps_the_feature_choices_of_an_inherited_entry() {
+    let plain = "sample = '1.0'\n";
+    let bare = "sample = { version = '1.0', default-features = false }\n";
+    for (case, shared, b, msg, features, defaults, version) in [
+        (
+            "a version and a feature it brings",
+            plain,
+            "sample = { workspace = true, features = ['extra'] }\n",
+            choose("update", &["b"], "1.1.0", &["late"], None),
+            vec!["extra", "late"],
+            None,
+            "1.1.0",
+        ),
+        (
+            "a feature alone",
+            plain,
+            INHERIT,
+            choose("add", &["b"], "", &["extra"], None),
+            vec!["extra"],
+            None,
+            "1.0.0",
+        ),
+        (
+            "a feature alone, in a table",
+            plain,
+            "[dependencies.sample]\nworkspace = true\nfeatures = ['std']\n",
+            choose("add", &["b"], "", &["std", "extra"], Some(true)),
+            vec!["std", "extra"],
+            None,
+            "1.0.0",
+        ),
+        (
+            "default features on",
+            bare,
+            INHERIT,
+            choose("add", &["b"], "", &[], Some(true)),
+            vec![],
+            Some(true),
+            "1.0.0",
+        ),
+        (
+            "default features on with a version",
+            bare,
+            "sample = { workspace = true, default-features = false }\n",
+            choose("update", &["b"], "1.1.0", &[], Some(true)),
+            vec![],
+            Some(true),
+            "1.1.0",
+        ),
+    ] {
+        let mut f = Setup {
+            shared,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let root = disk(&f.host, ROOT);
+        let plan = preview(&f.host, &mut f.panel, msg.clone()).unwrap();
+        assert_eq!(plan["quick"], true, "{case}: {plan}");
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert!(f.inherits("b"), "{case}");
+        let (found, on) = f.choices("b");
+        assert_eq!((found, on), (words(&features), defaults), "{case}");
+        assert_eq!(f.locked(), [version], "{case}");
+        assert_eq!(disk(&f.host, ROOT), root, "{case}");
+    }
+
+    // The workspace declaration gives it this feature already.
+    let mut f = Setup {
+        shared: "sample = { version = '1.0', features = ['extra'] }\n",
+        b: INHERIT,
+        ..Setup::default()
+    }
+    .build();
+    let msg = choose("update", &["b"], "1.1.0", &["extra"], Some(true));
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["files"], json!({}));
+}
+
+#[test]
+fn real_cargo_restores_a_feature_choice_it_refuses() {
+    for (case, lock, msg) in [
+        (
+            "unknown feature",
+            "1.0.0",
+            choose("add", &["b"], "", &["nope"], None),
+        ),
+        (
+            "unknown feature with a version",
+            "1.0.0",
+            choose("update", &["b"], "1.1.0", &["nope"], None),
+        ),
+        (
+            "a feature the installed version lacks",
+            "1.0.0",
+            choose("add", &["b"], "", &["late"], None),
+        ),
+        (
+            "a feature the chosen version lacks",
+            "1.1.0",
+            choose("update", &["b"], "1.0.0", &["late"], None),
+        ),
+    ] {
+        let mut f = Setup {
+            shared: "sample = '1.0'\n",
+            b: INHERIT,
+            lock,
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        let result = f.change(msg);
+        assert!(!error(&result).is_empty(), "{case}");
+        assert_eq!(f.files(), before, "{case}");
+    }
+}
+
+#[test]
+fn an_inherited_entry_cannot_turn_default_features_off() {
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        b: INHERIT,
+        ..Setup::default()
+    }
+    .build();
+    let before = f.files();
+    for (action, version) in [("add", ""), ("update", "1.1.0")] {
+        let msg = choose(action, &["b"], version, &["extra"], Some(false));
+        assert_eq!(
+            preview(&f.host, &mut f.panel, msg).unwrap_err(),
+            "b inherits sample, so its default features cannot be turned off there. Change the workspace declaration, or select only members with their own version."
+        );
+    }
+    assert_eq!(f.files(), before);
+}
+
+#[test]
+fn only_a_feature_choice_of_an_inherited_entry_needs_write_access() {
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        b: INHERIT,
+        write: false,
+        ..Setup::default()
+    }
+    .build();
+    let result = f.change(choose("add", &["b"], "", &["extra"], None));
+    assert!(error(&result).contains("project.write"), "{result}");
+    let result = f.change(choose("update", &["b"], "1.1.0", &[], None));
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.1.0"]);
+}
+
+#[test]
+fn an_own_entry_gets_a_default_features_flag_only_when_it_changes() {
+    let off = "sample = { version = '1.0', default-features = false }\n";
+    for (a, defaults, flag) in [
+        ("sample = '1.0'\n", None, None),
+        ("sample = '1.0'\n", Some(true), None),
+        (
+            "sample = '1.0'\n",
+            Some(false),
+            Some("--no-default-features"),
+        ),
+        (off, None, None),
+        (off, Some(false), None),
+        (off, Some(true), Some("--default-features")),
+    ] {
+        let mut f = Setup {
+            a,
+            ..Setup::default()
+        }
+        .build();
+        let msg = choose("upgrade", &["a"], "1.1.0", &[], defaults);
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        let commands = plan["preview"].as_str().unwrap();
+        let mut found = commands
+            .split_whitespace()
+            .filter(|word| word.ends_with("default-features"));
+        assert_eq!(found.next(), flag, "{a} {defaults:?}: {commands}");
     }
 }
 

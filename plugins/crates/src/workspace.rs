@@ -68,8 +68,8 @@ pub struct Dependency {
     pub target: Option<String>,
     git: bool,
     optional: bool,
-    features: Vec<String>,
-    defaults: bool,
+    pub features: Vec<String>,
+    pub defaults: bool,
 }
 #[derive(Serialize)]
 pub struct Declaration {

@@ -17,7 +17,10 @@ pub struct Plan {
     commands: Vec<Vec<String>>,
     /// The manifests each `cargo add` or `cargo remove` may write, by its place in `commands`.
     writes: BTreeMap<usize, Vec<String>>,
-    /// Crate and version to lock once the commands have resolved a new requirement.
+    /// Every `cargo add` gives an entry of one crate the new requirement, so
+    /// only the last one has to resolve.
+    requirements: bool,
+    /// Crate and version to lock once the commands have resolved the change.
     precise: Option<(String, semver::Version)>,
     /// What the change does to the versions of one crate. Without it the review opens.
     effect: Option<Effect>,
@@ -45,6 +48,47 @@ struct Add {
     holds: bool,
 }
 impl Add {
+    /// Writes the requested version and choices to an own entry, or adds one.
+    fn choices(info: &Workspace, r: &Request, member: &str, d: Option<&Dependency>) -> Self {
+        let pin = match d {
+            _ if r.action == "add" => "=",
+            Some(d) => operator(&d.req),
+            None => "",
+        };
+        let requirement = format!("{pin}{}", r.version);
+        let mut cmd = words(&["add"]);
+        cmd.push(if r.version.is_empty() {
+            r.name.clone()
+        } else {
+            format!("{}@{requirement}", r.name)
+        });
+        let defaults = match d {
+            Some(d) => r.new_defaults(d),
+            None => Some(r.defaults.unwrap_or(true)),
+        };
+        if let Some(on) = defaults {
+            cmd.push(
+                if on {
+                    "--default-features"
+                } else {
+                    "--no-default-features"
+                }
+                .into(),
+            );
+        }
+        if !r.features.is_empty() {
+            cmd.extend(words(&["--features", &r.features.join(", ")]));
+        }
+        if r.kind != "normal" {
+            cmd.push(format!("--{}", r.kind));
+        }
+        cmd.extend(words(&["-p", member]));
+        Self {
+            manifest: info.members[member].clone(),
+            cmd,
+            holds: d.is_some_and(|d| same_requirement(&d.req, &requirement)),
+        }
+    }
     /// Writes `requirement` to the entry and keeps the rest of it.
     fn requirement(info: &Workspace, d: &Dependency, requirement: &str) -> Self {
         let mut cmd = words(&["add", &format!("{}@{requirement}", d.name)]);
@@ -89,6 +133,8 @@ impl Entry {
 
 /// A member change that only the workspace declaration can make.
 pub const SHARED_REQUIREMENT: &str = "Change this shared requirement in the workspace Cargo.toml.";
+const TARGET: &str = "Edit target-specific dependencies in Cargo.toml";
+const REPLACE: &str = "Cannot replace a path, Git or renamed dependency";
 pub const EXPIRED: &str = "This preview expired. Preview the changes again.";
 
 #[derive(Deserialize, Default)]
@@ -478,104 +524,45 @@ impl Plan {
             self.effect = Some(effect);
             return Ok(());
         }
-        if action == "update" {
-            if version.is_empty()
-                || !r.members.iter().all(|m| {
-                    refs.iter()
-                        .any(|d| d.registry && d.member == *m && d.kind == r.kind)
-                })
-            {
-                return Err("Choose a registry version".into());
-            }
-            self.member_update(info, r, &refs, &mut effect, review)?;
-            self.effect = Some(effect);
-            return Ok(());
+        if action == "remove" {
+            return self.remove_members(info, r, &refs, review);
         }
-        let mut adds = vec![];
+        self.member_change(info, r, &refs, &mut effect, review)?;
+        self.effect = Some(effect);
+        Ok(())
+    }
+    fn remove_members(
+        &mut self,
+        info: &Workspace,
+        r: &Request,
+        refs: &[&Dependency],
+        review: &mut Review,
+    ) -> Outcome<()> {
+        let name = &r.name;
         for member in &r.members {
             let mut matches = refs
                 .iter()
                 .filter(|d| d.member == *member && d.kind == r.kind);
             let existing = matches.next();
             if matches.next().is_some() || existing.is_some_and(|d| d.target.is_some()) {
-                return Err("Edit target-specific dependencies in Cargo.toml".into());
+                return Err(TARGET.into());
             }
-            let mut cmd = if action == "remove" {
-                let dep = existing.ok_or("Dependency not declared for this member and kind")?;
-                review.title = format!("Remove {name}?");
-                review.confirmation = Some("Remove dependency");
-                review.summary = format!("Remove {name} from {}.", r.members.join(", "));
-                words(&["remove", identifier(&dep.key)?])
-            } else {
-                if existing.is_some_and(|d| !d.registry || d.key != name) {
-                    return Err("Cannot replace a path, Git or renamed dependency".into());
-                }
-                if existing.is_some_and(|d| d.shared) && !version.is_empty() {
-                    return Err(mixed(&refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
-                }
-                if action == "upgrade" && (existing.is_none() || version.is_empty()) {
-                    return Err("Choose a version of an installed dependency".into());
-                }
-                let pin = match existing {
-                    _ if action == "add" => "=",
-                    Some(d) => operator(&d.req),
-                    None => "",
-                };
-                let mut spec = name.to_owned();
-                if !version.is_empty() {
-                    spec.push_str(&format!("@{pin}{version}"));
-                }
-                let mut cmd = words(&[
-                    "add",
-                    &spec,
-                    if r.defaults.unwrap_or(true) {
-                        "--default-features"
-                    } else {
-                        "--no-default-features"
-                    },
-                ]);
-                if !r.features.is_empty() {
-                    cmd.extend(words(&["--features", &r.features.join(", ")]));
-                }
-                match existing {
-                    Some(d) => effect.entries.push(Entry::own(d)),
-                    None => {
-                        effect.gains.insert(member.clone());
-                    }
-                }
-                cmd
-            };
+            let dep = existing.ok_or("Dependency not declared for this member and kind")?;
+            let mut cmd = words(&["remove", identifier(&dep.key)?]);
             if r.kind != "normal" {
                 cmd.push(format!("--{}", r.kind));
             }
             cmd.extend(words(&["-p", member]));
-            let manifest = info.members[member].clone();
-            if action == "remove" {
-                // Cargo also drops a root declaration that no member inherits any more.
-                self.writes
-                    .insert(self.commands.len(), vec![manifest, ROOT.into()]);
-                self.commands.push(cmd);
-            } else {
-                let holds = existing.is_some_and(|d| {
-                    same_requirement(&d.req, &format!("{}{version}", operator(&d.req)))
-                });
-                adds.push(Add {
-                    manifest,
-                    cmd,
-                    holds,
-                });
-            }
+            // Cargo also drops a root declaration that no member inherits any more.
+            self.writes.insert(
+                self.commands.len(),
+                vec![info.members[member].clone(), ROOT.into()],
+            );
+            self.commands.push(cmd);
         }
-        if action == "upgrade" {
-            adds.extend(blocking(info, r, &refs, &mut effect, review)?);
-        }
-        self.add_all(adds);
-        if action == "upgrade" {
-            self.lock_later(name, version)?;
-        }
-        if action != "remove" {
-            self.effect = Some(effect);
-        }
+        review.title = format!("Remove {name}?");
+        review.confirmation = Some("Remove dependency");
+        review.summary = format!("Remove {name} from {}.", r.members.join(", "));
         Ok(())
     }
     fn skips_review(&self) -> bool {
@@ -656,9 +643,10 @@ impl Plan {
         self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
         self.lock_later(&d.name, version)
     }
-    /// Moves each member's own entry to `version`: through its requirement when
-    /// that does not admit the version, else through the lockfile alone.
-    fn member_update(
+    /// Changes the chosen entries together, whatever their order. `cargo add`
+    /// gives an own entry its requirement and choices. An inherited one keeps
+    /// `workspace = true`: the member gets its choices, the lockfile its version.
+    fn member_change(
         &mut self,
         info: &Workspace,
         r: &Request,
@@ -666,43 +654,124 @@ impl Plan {
         effect: &mut Effect,
         review: &mut Review,
     ) -> Outcome<()> {
-        let (name, version) = (r.name.as_str(), r.version.as_str());
-        let mut installed = BTreeSet::new();
-        let mut adds = vec![];
-        for member in &r.members {
-            for dep in refs
-                .iter()
-                .filter(|d| d.member == *member && d.kind == r.kind)
+        let version = r.version.as_str();
+        let installs = r.action == "add";
+        if version.is_empty() && !installs {
+            return Err("Choose a registry version".into());
+        }
+        let chosen = |d: &&&Dependency| r.members.contains(&d.member) && d.kind == r.kind;
+        for dep in refs.iter().filter(chosen).filter(|d| d.shared) {
+            if !version.is_empty()
+                && (r.action != "update" && mixed(refs, r).is_some()
+                    || installs
+                    || new_requirement(&dep.req, version)?.is_some())
             {
-                effect.entries.push(Entry::own(dep));
-                let Some(requirement) = new_requirement(&dep.req, version)? else {
-                    installed.insert(dep.version.as_str());
-                    continue;
-                };
-                if dep.shared {
-                    return Err(mixed(refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
-                }
-                if dep.target.is_some() {
-                    return Err("Edit target-specific dependencies in Cargo.toml".into());
-                }
-                if dep.key != name {
-                    return Err("Cannot replace a path, Git or renamed dependency".into());
-                }
-                adds.push(Add::requirement(info, dep, &requirement));
+                return Err(mixed(refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
             }
+        }
+        let mut adds = vec![];
+        let mut installed = BTreeSet::new();
+        for member in &r.members {
+            let mut known = false;
+            for dep in refs.iter().filter(chosen).filter(|d| d.member == *member) {
+                known = true;
+                effect.entries.push(Entry::own(dep));
+                if !dep.registry {
+                    return Err(REPLACE.into());
+                }
+                if dep.shared {
+                    self.choose_features(info, r, dep)?;
+                } else if dep.target.is_none() && dep.key == dep.name {
+                    adds.push(Add::choices(info, r, member, Some(dep)));
+                    continue;
+                } else if version.is_empty()
+                    || !r.features.is_empty()
+                    || r.new_defaults(dep).is_some()
+                    || new_requirement(&dep.req, version)?.is_some()
+                {
+                    let edit = dep.target.is_some();
+                    return Err(if edit { TARGET } else { REPLACE }.into());
+                }
+                installed.insert(dep.version.as_str());
+            }
+            if !known {
+                if !installs {
+                    return Err("Choose a version of an installed dependency".into());
+                }
+                effect.gains.insert(member.clone());
+                adds.push(Add::choices(info, r, member, None));
+            }
+        }
+        if version.is_empty() || installs {
+            self.add_all(adds);
+            return Ok(());
         }
         adds.extend(blocking(info, r, refs, effect, review)?);
         if !adds.is_empty() {
             self.add_all(adds);
-            return self.lock_later(name, version);
+            self.requirements = true;
+            return self.lock_later(&r.name, version);
         }
         for from in installed {
             let spec = if from.is_empty() || from.contains(',') {
-                name.to_owned()
+                r.name.clone()
             } else {
-                format!("{name}@{from}")
+                format!("{}@{from}", r.name)
             };
             self.commands.push(precise(&spec, version));
+        }
+        Ok(())
+    }
+    /// Writes the requested features an inherited entry does not have yet, and
+    /// `default-features` when it changes, to the member's manifest.
+    fn choose_features(&mut self, info: &Workspace, r: &Request, d: &Dependency) -> Outcome<()> {
+        let defaults = r.new_defaults(d);
+        if defaults == Some(false) {
+            return Err(format!(
+                "{} inherits {}, so its default features cannot be turned off there. Change the workspace declaration, or select only members with their own version.",
+                d.member, d.name
+            ));
+        }
+        let missing: Vec<_> = r
+            .features
+            .iter()
+            .filter(|f| !d.features.contains(f))
+            .collect();
+        if missing.is_empty() && defaults.is_none() {
+            return Ok(());
+        }
+        if d.target.is_some() {
+            return Err(TARGET.into());
+        }
+        let section = section(&d.kind)?;
+        self.edit(info, &info.members[&d.member], |doc| {
+            let old = section.replace('-', "_");
+            let section = if doc.contains_key(section) {
+                section
+            } else {
+                &old
+            };
+            let entry = doc
+                .get_mut(section)
+                .and_then(|s| s.get_mut(&d.key))
+                .and_then(Item::as_table_like_mut)
+                .ok_or("Missing inherited dependency")?;
+            if defaults.is_some() {
+                entry.insert("default-features", toml_edit::value(true));
+            }
+            if !missing.is_empty() {
+                let names = entry
+                    .entry("features")
+                    .or_insert(toml_edit::value(toml_edit::Array::new()))
+                    .as_array_mut()
+                    .ok_or("Invalid features")?;
+                names.extend(missing.into_iter().map(String::as_str));
+            }
+            Ok(true)
+        })?;
+        // Without a version to change, a feature must not bring another one.
+        if r.version.is_empty() && semver::Version::parse(&d.version).is_ok() {
+            self.lock_later(&d.name, &d.version)?;
         }
         Ok(())
     }
@@ -843,8 +912,7 @@ impl Plan {
     /// one still has to change its own requirement of the same crate.
     fn unfinished(&self, place: usize) -> Option<&String> {
         let is_add = |cmd: &Vec<String>| cmd[0] == "add";
-        // Without a version to lock, no new requirement is on its way.
-        if self.precise.is_none()
+        if !self.requirements
             || !is_add(&self.commands[place])
             || !self.commands[place + 1..].iter().any(is_add)
         {
@@ -1139,6 +1207,10 @@ fn about(path: &str, reason: &str) -> String {
 }
 
 impl Request {
+    /// The choice of default features, when it differs from what the entry has.
+    fn new_defaults(&self, d: &Dependency) -> Option<bool> {
+        self.defaults.filter(|on| *on != d.defaults)
+    }
     fn fields(&self, shared: bool) -> InlineTable {
         let mut fields = InlineTable::new();
         if shared {
