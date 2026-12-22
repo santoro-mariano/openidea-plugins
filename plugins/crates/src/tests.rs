@@ -442,6 +442,11 @@ fn shared_direct_and_root_install() {
         let h = fixture();
         let mut p = Panel::default();
         let name = if dest == "root" { "new_dep" } else { "sample" };
+        if dest == "member" {
+            // The fake Cargo writes no lockfile, so it has the result already.
+            let lock = read(&h, LOCK).replace("['sample']", "['sample 1.0.0-beta.1']");
+            h.add_file(LOCK, &format!("{lock}[[package]]\nname='sample'\nversion='1.2.3'\nsource='{REG}'\n[[package]]\nname='b'\nversion='0.1.0'\ndependencies=['sample 1.2.3']\n"));
+        }
         let members = if dest == "root" {
             json!([])
         } else {

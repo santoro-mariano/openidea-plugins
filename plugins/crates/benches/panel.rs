@@ -325,10 +325,12 @@ fn planned(project: &Project, message: &Value) -> (MockHost, Panel, Value) {
     (host, panel, plan)
 }
 
-/// The lockfile already holds the new line, so the lock step finds it.
+/// The lockfile already has every member on the new version, as Cargo leaves it.
+/// The versions before the change come from the graph.
 fn with_new_line() -> Project {
     let mut project = project();
     let (_, lock) = project.files.last_mut().unwrap();
+    *lock = lock.replace("[\"shared00\",", "[\"shared00 2.0.0\",");
     lock.push_str(&format!(
         "[[package]]\nname = \"shared00\"\nversion = \"2.0.0\"\nsource = \"{REGISTRY}\"\n"
     ));
@@ -353,10 +355,18 @@ fn apply_and_undo(c: &mut Criterion) {
     });
 }
 
-/// One `cargo add` for each pin, then the lock step. The mock cannot change a
-/// file while a command runs, so neither command fails here.
+/// One `cargo add` for each pin, then the check of the lockfile. The mock cannot
+/// change a file while a command runs, so neither command fails here, and the
+/// lockfile has the result from the start.
 fn update_two_pins(c: &mut Criterion) {
-    let project = pinned();
+    let mut project = pinned();
+    let (_, lock) = project.files.last_mut().unwrap();
+    *lock = lock
+        .replacen("[\"shared00\",", "[\"pinned\", \"shared00\",", 2)
+        .replace(
+            "name = \"pinned\"\nversion = \"1.0.0\"",
+            "name = \"pinned\"\nversion = \"1.1.0\"",
+        );
     let message = json!({"op":"preview","action":"upgrade","name":"pinned","version":"1.1.0",
         "members":["member00","member01"],"kind":"normal"});
     c.bench_function("update two pins", |bencher| {
@@ -369,7 +379,7 @@ fn update_two_pins(c: &mut Criterion) {
                 let changes = runs.iter().filter(|run| {
                     run.args[0] != "metadata" && !run.args.iter().any(|a| a == "--dry-run")
                 });
-                assert_eq!(changes.count(), 3);
+                assert_eq!(changes.count(), 2);
                 (host, panel)
             },
             BatchSize::PerIteration,

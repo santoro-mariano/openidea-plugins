@@ -429,6 +429,27 @@ fn a_change_names_the_members_it_moves() {
         (older, change("upgrade", &["a"], "1.1.0"), true, ""),
     ] {
         let h = world.build();
+        // The fake Cargo writes no lockfile, so it has the result already. The
+        // versions before the change come from the graph.
+        let new = msg["version"].as_str().unwrap();
+        let mut lock = read(&h, LOCK);
+        if !lock.contains(new) {
+            lock.push_str(&format!(
+                "[[package]]\nname='sample'\nversion='{new}'\nsource='{REG}'\n"
+            ));
+        }
+        let old = lock.matches("name='sample'").count() > 1;
+        let edge = if old {
+            format!("sample {new}")
+        } else {
+            "sample".into()
+        };
+        for name in ["a", "b"] {
+            lock.push_str(&format!(
+                "[[package]]\nname='{name}'\nversion='0.1.0'\ndependencies=['{edge}']\n"
+            ));
+        }
+        h.add_file(LOCK, &lock);
         let mut p = Panel::default();
         // The summary of a workspace update has named the inheriting members already.
         let named = msg["destination"] == "root";
@@ -437,13 +458,56 @@ fn a_change_names_the_members_it_moves() {
         assert_eq!(plan["moves"], moves);
         let summary = plan["summary"].as_str().unwrap();
         assert!(named || summary.ends_with(moves), "{plan}");
-        // The fake Cargo resolves nothing, so only a change that needs no lock step ends well.
         let reply = apply(&h, &mut p, &plan).unwrap();
-        if reply["error"].is_null() {
-            assert_eq!(reply["moves"], moves);
-        } else {
-            assert_eq!(reply["moves"], "");
-        }
+        assert!(reply["error"].is_null(), "{reply}");
+        assert_eq!(reply["moves"], moves);
+    }
+}
+
+#[test]
+fn the_graph_decides_before_the_lockfile() {
+    let h = World {
+        a: Some((">=1, <3", &["2.0.0"])),
+        deeper: &["1.0.0"],
+        ..World::default()
+    }
+    .build();
+    let mut lock = read(&h, LOCK);
+    lock.push_str(
+        "[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['sample 1.0.0', 'sample 2.0.0']\n",
+    );
+    h.add_file(LOCK, &lock);
+    let reply = call(&h, &mut Panel::default(), json!({"op":"workspace"})).unwrap();
+    assert_eq!(reply["resolved"], true);
+    assert_eq!(reply["deps"][0]["version"], "2.0.0");
+}
+
+#[test]
+fn an_install_the_lockfile_does_not_show_fails() {
+    let sample = |v: &str| format!("[[package]]\nname='sample'\nversion='{v}'\nsource='{REG}'\n");
+    let b =
+        |edges: &str| format!("[[package]]\nname='b'\nversion='0.1.0'\ndependencies=[{edges}]\n");
+    let unclear = "Cargo.lock does not show which sample version b uses.";
+    for (lock, error) in [
+        (sample("1.1.0") + &b("'sample'"), Value::Null),
+        (sample("1.1.0") + &b(""), json!(unclear)),
+        (sample("1.1.0"), json!(unclear)),
+        // An older version of the member's folder is another package.
+        (
+            sample("1.1.0") + &b("'sample'").replace("0.1.0", "0.2.0"),
+            json!(unclear),
+        ),
+        (
+            sample("2.0.0") + &b("'sample'"),
+            json!("Cargo locked no sample version compatible with 1.1.0."),
+        ),
+    ] {
+        let h = World::default().build();
+        h.add_file(LOCK, &lock);
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, change("add", &["b"], "1.1.0")).unwrap();
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        assert_eq!(reply["error"], error, "{lock}");
     }
 }
 

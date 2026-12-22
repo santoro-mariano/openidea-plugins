@@ -343,6 +343,7 @@ impl Fixture {
 }
 
 const INHERIT: &str = "sample.workspace = true\n";
+const RANGE: &str = "sample = '>=1.0, <3'\n";
 
 fn shared(version: &str) -> Value {
     json!({"action":"update","destination":"root","name":"sample","members":[],"kind":"normal","version":version})
@@ -1429,6 +1430,14 @@ fn real_cargo_leaves_entries_on_another_line_alone() {
                 Graph::Refused => f.without_graph(),
                 Graph::Outdated => f.append("a/Cargo.toml", "early = '1.0'\n"),
             }
+            let listed = call(&f.host, &mut f.panel, json!({"op":"workspace"})).unwrap();
+            let listed = listed["deps"].as_array().unwrap().iter();
+            let versions: Vec<_> = listed
+                .filter(|d| d["member"] == "b")
+                .map(|d| d["version"].as_str().unwrap())
+                .collect();
+            let installed = if dev == "2" { "2.1.0" } else { "2.0.0" };
+            assert_eq!(versions, ["1.0.0", installed], "{case}");
             let msg = member("upgrade", &["a"], version);
             let plan = preview(&f.host, &mut f.panel, msg).unwrap();
             assert_eq!(plan["quick"], quick, "{case}: {plan}");
@@ -1683,7 +1692,6 @@ fn real_cargo_lets_an_install_move_a_range_that_blocks_it() {
 
 #[test]
 fn real_cargo_refuses_an_update_across_lines_that_another_entry_blocks() {
-    let range = "sample = '>=1.0, <3'\n";
     let views = |version: &'static str| [shared(version), member("upgrade", &["a"], version)];
     for (b, c, edge, version) in [
         ("sample = '2'\n", "", "", "1.1.0"),
@@ -1697,7 +1705,7 @@ fn real_cargo_refuses_an_update_across_lines_that_another_entry_blocks() {
     ] {
         for msg in views(version) {
             let mut f = Setup {
-                shared: range,
+                shared: RANGE,
                 a: INHERIT,
                 b,
                 c,
@@ -1720,7 +1728,6 @@ fn real_cargo_refuses_an_update_across_lines_that_another_entry_blocks() {
 
 #[test]
 fn real_cargo_names_every_member_that_changes_line() {
-    let range = "sample = '>=1.0, <3'\n";
     let own = "sample = '1.0'\n";
     let any = "sample = '>=1'\n";
     for (case, b, c, msg, summary, moves) in [
@@ -1750,7 +1757,7 @@ fn real_cargo_names_every_member_that_changes_line() {
         ),
     ] {
         let mut f = Setup {
-            shared: range,
+            shared: RANGE,
             a: INHERIT,
             b,
             c,
@@ -1772,7 +1779,7 @@ fn real_cargo_names_every_member_that_changes_line() {
 #[test]
 fn real_cargo_may_keep_a_range_on_another_version() {
     let mut f = Setup {
-        a: "sample = '>=1.0, <3'\n",
+        a: RANGE,
         b: "sample = '2'\n",
         c: "sample = '1.0'\n",
         ..Setup::default()
@@ -1808,4 +1815,122 @@ fn real_cargo_names_the_other_section_of_a_selected_member() {
         "1.0"
     );
     assert_eq!(f.locked(), ["1.1.0"]);
+}
+
+#[test]
+fn real_cargo_installs_the_chosen_version_or_fails() {
+    for (case, b, c, lock, version, outcome) in [
+        // Cargo first gives `a` the version of `b`, which then moves too.
+        (
+            "beside an older line",
+            "sample = '1.0'\n",
+            "",
+            "1.2.0",
+            "1.1.0",
+            Ok(&["1.1.0"][..]),
+        ),
+        (
+            "no longer on its line",
+            "sample = '1.0'\n",
+            "",
+            "1.2.0",
+            "2.0.0",
+            Err("Cargo locked no sample version compatible with 2.0.0."),
+        ),
+        ("alone", "", "", "1.0.0", "2.0.0", Ok(&["2.0.0"])),
+        // Another member has the version, which says nothing about `a`.
+        (
+            "only another member has it",
+            "sample = '1.0'\n",
+            "sample = '2.0'\n",
+            "1.0.0",
+            "2.1.0",
+            Err("Cargo kept sample 1.0.0 for a, not 2.1.0."),
+        ),
+    ] {
+        for msg in [shared(version), member("upgrade", &["a"], version)] {
+            let mut f = Setup {
+                shared: RANGE,
+                a: INHERIT,
+                b,
+                c,
+                lock,
+                ..Setup::default()
+            }
+            .build();
+            let before = f.files();
+            let result = f.change(msg);
+            match outcome {
+                Ok(locked) => {
+                    assert!(result["error"].is_null(), "{case}: {result}");
+                    assert_eq!(f.locked(), locked, "{case}");
+                }
+                Err(reason) => {
+                    assert_eq!(error(&result), reason, "{case}");
+                    assert_eq!(result["moves"], "", "{case}");
+                    assert_eq!(f.files(), before, "{case}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn real_cargo_tells_the_sections_of_a_member_apart() {
+    for (shared, a) in [
+        (
+            "",
+            "sample = '>=1.0, <3'\n[dev-dependencies]\nsample = '1.0'\n",
+        ),
+        (
+            RANGE,
+            "sample.workspace = true\n[dev-dependencies]\nsample = '1.0'\n",
+        ),
+    ] {
+        for version in ["2.0.0", "1.1.0"] {
+            let mut f = Setup {
+                shared,
+                a,
+                ..Setup::default()
+            }
+            .build();
+            assert_eq!(f.locked(), ["1.0.0", "2.1.0"]);
+            let before = f.files();
+            let msg = member("upgrade", &["a"], version);
+            // Cargo cannot tell which of the two an inherited entry has, and refuses.
+            let Ok(plan) = preview(&f.host, &mut f.panel, msg) else {
+                assert_eq!(f.files(), before, "{a} {version}");
+                assert!(!shared.is_empty(), "{version}");
+                continue;
+            };
+            let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+            if result["error"].is_null() {
+                let expected = match version {
+                    "2.0.0" => &["1.0.0", "2.0.0"][..],
+                    _ => &["1.1.0"],
+                };
+                assert_eq!(f.locked(), expected, "{a} {version}");
+            } else {
+                assert_eq!(f.files(), before, "{a} {version}: {result}");
+            }
+        }
+    }
+}
+
+#[test]
+fn real_cargo_promises_no_version_for_other_changes() {
+    let mut features = member("add", &["a"], "");
+    features["features"] = json!(["extra"]);
+    for msg in [inherit(&["c"], "1.1.0"), features] {
+        let mut f = Setup {
+            shared: RANGE,
+            a: INHERIT,
+            b: "sample = '1.0'\n",
+            c: "early = '1.0'\n",
+            ..Setup::default()
+        }
+        .build();
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{result}");
+    }
 }

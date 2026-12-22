@@ -3,8 +3,8 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
-    Declaration, Dependency, LOCK, ROOT, admits, admitted, disk_text, inherits, locked, parse,
-    same_line, section,
+    Declaration, Dependency, LOCK, LockedVersions, ROOT, admits, admitted, disk_text, inherits,
+    locked, locked_versions, parse, same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -18,11 +18,11 @@ pub struct Plan {
     commands: Vec<Vec<String>>,
     /// The manifests each `cargo add` or `cargo remove` may write, by its place in `commands`.
     writes: BTreeMap<usize, Vec<String>>,
-    /// Every `cargo add` gives an entry of one crate the new requirement, so
-    /// only the last one has to resolve.
+    /// Entries of one crate get a new requirement. Cargo may lock another version
+    /// that it admits, and of several `cargo add` only the last has to resolve.
     requirements: bool,
-    /// Crate and version to lock once the commands have resolved the change.
-    precise: Option<(String, semver::Version)>,
+    /// The entries of that crate as the change leaves them, to check what Cargo locked.
+    uses: Vec<Use>,
     /// The crate a change of one crate is about.
     name: String,
     /// What the change does to that crate. Without it the review opens.
@@ -187,6 +187,27 @@ impl Add {
         }
     }
 }
+/// An entry of the crate, with the requirement it has after the change.
+struct Use {
+    member: String,
+    /// The member's own package version.
+    package: String,
+    requirement: String,
+    /// The change promises this entry the chosen version.
+    promised: bool,
+}
+impl Use {
+    /// The versions Cargo.lock lists for the member that this entry can use.
+    fn found(&self, name: &str, lock: &LockedVersions) -> Vec<semver::Version> {
+        let key = (self.member.clone(), self.package.clone(), name.to_owned());
+        let listed = lock.get(&key).into_iter().flatten();
+        listed
+            .filter_map(|v| semver::Version::parse(v).ok())
+            .filter(|v| admits(&self.requirement, v))
+            .collect()
+    }
+}
+
 /// A dependency entry the user selected.
 struct Entry {
     /// The member that holds it, or `None` for the workspace declaration.
@@ -303,6 +324,47 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
     Ok(others)
 }
 
+/// Every crates.io entry of the crate as the change leaves it, when the change
+/// promises a version.
+fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) -> Vec<Use> {
+    let (version, entries, gains) = match change {
+        Some(Change::Installs {
+            version,
+            entries,
+            gains,
+        }) => (version, entries, gains),
+        Some(
+            Change::Expects { .. }
+            | Change::Declares { .. }
+            | Change::Stays { .. }
+            | Change::CargoPicks,
+        )
+        | None => return vec![],
+    };
+    let one = |member: &String, requirement: &str, promised| Use {
+        member: member.clone(),
+        package: info.member_versions[member].clone(),
+        requirement: requirement.into(),
+        promised,
+    };
+    let old = info.deps.iter().filter(|d| d.name == name && d.registry);
+    old.map(|d| {
+        let selected = entries.iter().find(|e| e.holds(d));
+        let updated = others.iter().find_map(|(other, fate)| match fate {
+            Fate::Updates(requirement) if std::ptr::eq(*other, d) => Some(requirement),
+            _ => None,
+        });
+        let new = selected.and_then(|e| e.rewritten.as_ref()).or(updated);
+        one(&d.member, new.unwrap_or(&d.req), selected.is_some())
+    })
+    .chain(
+        gains
+            .iter()
+            .map(|member| one(member, &format!("={version}"), true)),
+    )
+    .collect()
+}
+
 /// Gives the new version to each member's own entry that blocks it on the new
 /// version's line. The others stay: another file has to change, or the new
 /// requirement could take the entry to another major version.
@@ -402,6 +464,7 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
     }
     plan.judge(&info, &review.others)?;
     plan.describe(&info, &mut review)?;
+    plan.uses = uses(&info, &plan.name, plan.change.as_ref(), &review.others);
     let mut output = vec![];
     if !plan.edits.is_empty() {
         output.push(diff(&info.files, &plan.edits));
@@ -421,9 +484,13 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
             output.push(cargo(project, &args)?.stderr.trim().to_owned());
         }
     }
-    if let Some((name, version)) = &plan.precise {
+    if plan.requirements
+        && let Some(change) = &plan.change
+        && let Some(version) = change.version()
+    {
+        let name = &plan.name;
         output.push(format!("$ cargo update -p {name} --precise {version}"));
-        for old in plan.change.iter().flat_map(Change::versions_left) {
+        for old in change.versions_left() {
             output.push(format!(
                 "$ cargo update -p {name}@{old} --precise {version}"
             ));
@@ -966,7 +1033,7 @@ impl Plan {
             return Ok(None);
         };
         self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
-        self.lock_later(&d.name, version)?;
+        self.requirements = true;
         Ok(Some(requirement))
     }
     /// Changes the chosen entries together, whatever their order. `cargo add`
@@ -1048,7 +1115,7 @@ impl Plan {
         if !adds.is_empty() {
             self.add_all(adds);
             self.requirements = true;
-            return self.lock_later(&r.name, version);
+            return Ok(());
         }
         for from in installed {
             let spec = if from.is_empty() || from.contains(',') {
@@ -1117,11 +1184,6 @@ impl Plan {
             self.commands.push(add.cmd);
         }
     }
-    fn lock_later(&mut self, name: &str, version: &str) -> Outcome<()> {
-        let version = semver::Version::parse(version).map_err(|_| "Invalid version")?;
-        self.precise = Some((name.into(), version));
-        Ok(())
-    }
     fn add_root(&mut self, info: &Workspace, name: &str, fields: InlineTable) -> Outcome<()> {
         self.edit(info, ROOT, |doc| {
             insert(
@@ -1187,28 +1249,7 @@ impl Plan {
                     (Err(failure), _) => return Err(failure.into()),
                 }
             }
-            if let Some((name, version)) = &self.precise {
-                let lock = disk_text(project, LOCK)?;
-                let from = locked(&lock, name)?
-                    .into_iter()
-                    .find(|v| same_line(v, version))
-                    .ok_or_else(|| {
-                        format!("Cargo locked no {name} version compatible with {version}.")
-                    })?;
-                let chosen = version.to_string();
-                if from != *version {
-                    let cmd = precise(&format!("{name}@{from}"), &chosen);
-                    output.push_str(&run(project, &cmd, task)?);
-                }
-                for old in self.change.iter().flat_map(Change::versions_left) {
-                    let lock = disk_text(project, LOCK)?;
-                    if locked(&lock, name)?.contains(&old) {
-                        let cmd = precise(&format!("{name}@{old}"), &chosen);
-                        output.push_str(&run(project, &cmd, task)?);
-                    }
-                }
-            }
-            Ok(())
+            self.settle(project, task, &mut output)
         })();
         let mut error = result.err();
         if let Some(reason) = &mut error {
@@ -1249,6 +1290,59 @@ impl Plan {
         };
         let changes: String = changes.chars().take(60000).collect();
         Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo,"unchanged":unchanged}))
+    }
+    /// Makes sure that every entry that was promised the chosen version has it.
+    /// Cargo may have locked another one that the requirement admits: that one is
+    /// moved once, when it is a version the review was about. Fails otherwise.
+    fn settle(
+        &self,
+        project: &host::Project,
+        task: &host::Task,
+        output: &mut String,
+    ) -> Outcome<()> {
+        let Some((change, new)) = self.change.as_ref().and_then(|c| Some((c, c.target()?))) else {
+            return Ok(());
+        };
+        let name = &self.name;
+        let left = change.versions_left();
+        let mut moved = BTreeSet::new();
+        for (place, entry) in self.uses.iter().enumerate().filter(|(_, u)| u.promised) {
+            loop {
+                let lock = disk_text(project, LOCK)?;
+                let found = entry.found(name, &locked_versions(&lock)?);
+                // The lockfile lists a member's versions, not which entry uses which.
+                let shares = |(other, u): (usize, &Use)| {
+                    other != place && u.member == entry.member && admits(&u.requirement, &new)
+                };
+                if found.contains(&new)
+                    && (found.len() == 1 || !self.uses.iter().enumerate().any(shares))
+                {
+                    break;
+                }
+                let from = found.iter().find(|v| {
+                    **v != new && (same_line(v, &new) || left.contains(v)) && !moved.contains(*v)
+                });
+                if let Some(from) = from {
+                    let cmd = precise(&format!("{name}@{from}"), &new.to_string());
+                    output.push_str(&run(project, &cmd, task)?);
+                    moved.insert(from.clone());
+                    continue;
+                }
+                return Err(
+                    if !locked(&lock, name)?.iter().any(|v| same_line(v, &new)) {
+                        format!("Cargo locked no {name} version compatible with {new}.")
+                    } else if let [kept] = found.as_slice() {
+                        format!("Cargo kept {name} {kept} for {}, not {new}.", entry.member)
+                    } else {
+                        format!(
+                            "Cargo.lock does not show which {name} version {} uses.",
+                            entry.member
+                        )
+                    },
+                );
+            }
+        }
+        Ok(())
     }
     /// The manifest of a `cargo add` that may fail to resolve, because a later
     /// one still has to change its own requirement of the same crate.
@@ -1748,6 +1842,13 @@ mod tests {
                 "1.1.0",
                 None,
                 &[("a", "^1", "1.0.0"), ("b", "^2", "1.0.0, 2.1.0")],
+                None,
+            ),
+            (
+                "a listed version the selected one excludes",
+                "2.1.0",
+                None,
+                &[("a", "^2", "1.0.0, 2.0.0"), ("b", "^1", "1.0.0")],
                 None,
             ),
             (

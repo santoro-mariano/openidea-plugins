@@ -100,6 +100,9 @@ pub struct Workspace {
     pub files: BTreeMap<String, String>,
     #[serde(skip)]
     pub root: String,
+    /// The package version of each member, as Cargo.lock names it.
+    #[serde(skip)]
+    pub member_versions: BTreeMap<String, String>,
 }
 
 pub fn section(kind: &str) -> Outcome<&'static str> {
@@ -153,7 +156,10 @@ pub fn disk_text(project: &host::Project, path: &str) -> Outcome<String> {
 fn git(source: &Option<String>) -> bool {
     source.as_deref().is_some_and(|s| s.starts_with("git+"))
 }
-fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTreeSet<String>>> {
+pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<String>>;
+/// The crates.io versions the lockfile lists for each member, by the member's
+/// name and version and the crate's name.
+pub fn locked_versions(text: &str) -> Outcome<LockedVersions> {
     let mut locked = BTreeMap::new();
     let doc = parse(text)?;
     let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) else {
@@ -365,12 +371,14 @@ impl Workspace {
         // Read only when the graph gives a crates.io entry no version.
         let mut locked = None;
         let mut members = BTreeMap::new();
+        let mut member_versions = BTreeMap::new();
         let mut deps = vec![];
         let mut owners: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
         for id in &meta.workspace_members {
             let p = package(id)?;
             let path = relative(&root, &p.manifest_path)?;
             members.insert(p.name.clone(), path.clone());
+            member_versions.insert(p.name.clone(), p.version.clone());
             if !files.contains_key(&path) {
                 files.insert(path.clone(), disk_text(project, &path)?);
             }
@@ -457,6 +465,7 @@ impl Workspace {
         }
         let manifest = parse(&files[ROOT])?;
         let mut info = Self {
+            member_versions,
             members,
             deps,
             transitive,
