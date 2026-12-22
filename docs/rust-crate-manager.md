@@ -99,6 +99,9 @@ crate name to update:
 - A blue arrow is a compatible version and applies at once.
 - An amber arrow is a breaking version and opens the review first.
 
+In a member view, an arrow on an inherited dependency can change the
+[shared requirement](#install-and-inherit-dependencies) for other members too.
+
 Hover over a dependency or focus it with the keyboard to reveal the trash
 button. Removing always asks first. Select the crate name to see details or
 choose between multiple declarations.
@@ -118,20 +121,21 @@ the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
 features are declared on those members. Standalone packages have no arrow.
 
-Update adjusts the member requirement, preserving exact pins. For inherited
-dependencies it updates the workspace lockfile within the shared requirement.
-Remove affects only the selected members.
+Update adjusts the member requirement, preserving exact pins. Remove affects
+only the selected members.
 
-To move a shared dependency past its requirement, such as to a breaking
-version:
+Updating an inherited dependency within the shared requirement changes only
+Cargo.lock. A version outside it, from a member view or **Workspace**, rewrites
+the requirement in the root manifest:
 
-1. Select **Workspace**. A member view refuses this update.
-2. Select the crate and choose the version.
-3. Select **Update lockfile**, then apply the review if one opens.
+- Every member that inherits the dependency gets the new requirement.
+- A member with its own entry keeps that entry.
+- An `=` pin stays a pin. A `~` requirement becomes a plain version.
 
-The plugin writes the new version in the root manifest, keeping an `=` pin,
-for every member that inherits it. When you update a version, Cargo.lock gets
-the one you picked, or the change fails.
+A newer compatible version outside an `=` or `~` requirement applies in one
+click, and the footer names the members that move. A breaking or older version
+opens the review first. When you update a version, Cargo.lock gets the one you
+picked, or the change fails.
 
 ## Review Cargo changes
 
@@ -164,7 +168,8 @@ lockfile. A change that edits no manifest shows its Cargo commands, run with
 ## If a change fails
 
 The plugin puts back every file the change wrote, Cargo.lock included, and
-shows the error. The message also names what it could not put back:
+shows the error. When every file is back, the panel says so. Otherwise the
+message names what it could not put back:
 
 - A file you edited by hand while the change ran, if Cargo was not writing it.
   Your edit stays.
@@ -184,10 +189,12 @@ failed change does not replace it.
 Undo is refused, and writes nothing, if one of those files or Cargo.lock has
 changed since or has unsaved edits.
 
-The footer explains why when Undo is not offered:
+If a change alters no file, the footer says **Nothing changed** and there is
+nothing to undo, including the change before it.
+
+The footer explains why when Undo is not offered for other reasons:
 
 - The change created Cargo.lock.
-- No file changed.
 - The before and after copies of the files exceed 4 MiB.
 - The plugin could not save them.
 
