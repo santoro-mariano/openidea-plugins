@@ -206,12 +206,12 @@ impl Fixture {
             Ok(real(&dir, args))
         });
     }
-    /// Makes `cargo <name>` say it failed after it did its work.
-    fn fail_late(&self, name: &'static str) {
+    /// Makes `cargo <name>` for `member` say it failed after it did its work.
+    fn fail_late(&self, name: &'static str, member: &'static str) {
         let dir = self.disk.dir.clone();
         self.host.on_process("cargo", move |args, _| {
             let mut out = real(&dir, args);
-            if args[0] == name && changes_files(args) {
+            if args[0] == name && args.last().is_some_and(|a| a == member) {
                 out.status = Some(101);
                 out.stderr = "failed late".into();
             }
@@ -543,7 +543,7 @@ fn real_cargo_changes_and_restores_a_single_crate() {
     ] {
         let mut f = build();
         let before = f.files();
-        f.fail_late(command);
+        f.fail_late(command, "a");
         let result = f.change(change);
         assert_eq!(error(&result), "failed late");
         assert_eq!(result["unchanged"], true, "{result}");
@@ -593,6 +593,45 @@ fn real_cargo_writes_to_an_open_file_are_noticed() {
     let result = f.change(member("upgrade", &["a"], "2.0.0"));
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(f.locked(), ["1.0.0", "2.0.0"]);
+}
+
+#[test]
+fn real_cargo_failed_removal_restores_the_declaration() {
+    let loads = |f: &Fixture| {
+        let project = f.host.invocation().project().unwrap();
+        Workspace::load(&project).map(|info| info.workspace_deps.len())
+    };
+    // Cargo drops a declaration nobody inherits any more before it resolves.
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        ..Setup::default()
+    }
+    .build();
+    let b = disk(&f.host, "b/Cargo.toml");
+    f.host
+        .add_file("b/Cargo.toml", &format!("{b}missing = '1'\n"));
+    let before = f.files();
+    let result = f.change(member("remove", &["a"], ""));
+    assert!(error(&result).contains("missing"), "{result}");
+    assert_eq!(f.files(), before);
+    assert_eq!(result["unchanged"], true);
+    assert_eq!(loads(&f), Ok(1));
+    drop(f);
+
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        b: INHERIT,
+        ..Setup::default()
+    }
+    .build();
+    let before = f.files();
+    f.fail_late("remove", "b");
+    let result = f.change(member("remove", &["a", "b"], ""));
+    assert_eq!(error(&result), "failed late");
+    assert_eq!(f.files(), before);
+    assert_eq!(loads(&f), Ok(1));
 }
 
 #[test]

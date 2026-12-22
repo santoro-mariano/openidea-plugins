@@ -15,8 +15,8 @@ pub struct Plan {
     before: Files,
     edits: Files,
     commands: Vec<Vec<String>>,
-    /// The manifest each `cargo add` or `cargo remove` writes, by its place in `commands`.
-    writes: BTreeMap<usize, String>,
+    /// The manifests each `cargo add` or `cargo remove` may write, by its place in `commands`.
+    writes: BTreeMap<usize, Vec<String>>,
     /// Crate and version to lock once the commands have resolved a new requirement.
     precise: Option<(String, semver::Version)>,
     /// What the change does to the versions of one crate. Without it the review opens.
@@ -522,8 +522,12 @@ impl Plan {
                 cmd.push(format!("--{}", r.kind));
             }
             cmd.extend(words(&["-p", member]));
-            self.writes
-                .insert(self.commands.len(), info.members[member].clone());
+            let mut manifests = vec![info.members[member].clone()];
+            if action == "remove" {
+                // Cargo also drops a root declaration that no member inherits any more.
+                manifests.push(ROOT.into());
+            }
+            self.writes.insert(self.commands.len(), manifests);
             self.commands.push(cmd);
         }
         if action == "upgrade" {
@@ -647,7 +651,7 @@ impl Plan {
                 }
                 cmd.extend(words(&["-p", member]));
                 self.writes
-                    .insert(self.commands.len(), info.members[member].clone());
+                    .insert(self.commands.len(), vec![info.members[member].clone()]);
                 self.commands.push(cmd);
             }
         }
@@ -716,7 +720,13 @@ impl Plan {
             }
             for (place, cmd) in self.commands.iter().enumerate() {
                 cargos.insert(LOCK);
-                cargos.extend(self.writes.get(&place).map(String::as_str));
+                cargos.extend(
+                    self.writes
+                        .get(&place)
+                        .into_iter()
+                        .flatten()
+                        .map(String::as_str),
+                );
                 output.push_str(&run(project, cmd, task)?);
             }
             if let Some((name, version)) = &self.precise {
@@ -815,7 +825,7 @@ impl Plan {
             .filter(|(path, _)| {
                 path.as_str() == LOCK
                     || written.contains(path)
-                    || self.writes.values().any(|named| named == *path)
+                    || self.writes.values().flatten().any(|named| named == *path)
             })
             .map(|(path, before)| (path, before, disk_text(project, path)))
             .collect();
