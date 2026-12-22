@@ -945,10 +945,11 @@ fn compatible_versions() {
 fn member_update_past_the_requirement() {
     let update = |kind: &str| json!({"action":"update","name":"sample","version":"2.0.0","kind":kind,"members":["a"]});
     let shared = fixture();
-    let err = preview(&shared, &mut Panel::default(), update("normal")).unwrap_err();
+    // Refused, with the flag the page needs to ask for the workspace change.
+    let reply = preview(&shared, &mut Panel::default(), update("normal")).unwrap();
     assert_eq!(
-        err,
-        "Change this shared requirement in the workspace Cargo.toml."
+        reply,
+        json!({"error":"Change this shared requirement in the workspace Cargo.toml.","sharedRequirement":true})
     );
     drop(shared);
 
@@ -997,4 +998,15 @@ fn member_update_past_the_requirement() {
         apply(&h, &mut p, &plan).unwrap()["error"],
         "Cargo locked no sample version compatible with 2.0.0."
     );
+}
+
+#[test]
+fn a_failed_change_that_was_restored_says_every_file_is_as_before() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    process(&h, metadata(), true);
+    let result = apply(&h, &mut p, &plan).unwrap();
+    assert!(!result["error"].is_null(), "{result}");
+    assert_eq!(result["diff"], "Every file is as it was before the change.");
 }

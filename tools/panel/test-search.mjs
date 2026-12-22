@@ -429,6 +429,90 @@ test("a breaking update is marked on the row", () => {
   assert.match(breaking["aria-label"], /breaking version/);
 });
 
+test("an inherited update past the requirement previews the workspace change", () => {
+  const { ctx, $, reply, change, ops, sent } = oneClick();
+  $("scope").value = "app";
+  change({ shared: true, key: "time" }, "2.0.0");
+  reply({ error: "Change this shared requirement.", sharedRequirement: true });
+  assert.deepEqual(ops(), ["preview", "preview"]);
+  const { op, action, destination, members, kind, key, version } = sent[1];
+  assert.deepEqual(
+    { op, action, destination, members: [...members], kind, key, version },
+    {
+      op: "preview",
+      action: "update",
+      destination: "root",
+      members: [],
+      kind: "normal",
+      key: "time",
+      version: "2.0.0",
+    },
+  );
+  assert.doesNotMatch($("status").textContent, /shared requirement/);
+  reply({ preview: "diff", token: "a", quick: false });
+  assert.equal(ops().at(-1), "review:open");
+  assert.equal($("scope").value, "app");
+  ctx.reviewMessage("review:closed");
+});
+
+test("a member's own entry is never turned into a workspace change", () => {
+  const { $, reply, change, ops } = oneClick();
+  change({ shared: false }, "2.0.0");
+  reply({ error: "refused", sharedRequirement: true });
+  assert.deepEqual(ops(), ["preview"]);
+  assert.match($("status").textContent, /refused/);
+});
+
+test("the workspace button says Update or Downgrade, not a lockfile change", () => {
+  const { ctx, $ } = renderPanel();
+  ctx.WORKSPACE = $("scope").value = ":workspace";
+  $("features").querySelectorAll = $("members").querySelectorAll = () => [];
+  $("installed").classList = { toggle() {} };
+  $("kind").value = "normal";
+  const label = (version) => {
+    $("version").value = version;
+    runInNewContext(
+      'showSourceIcon = filterFlags = () => {}; versions = [{}]; selection={name:"time",key:"time",refs:[{version:"1.2.0", req:"^1", inheritors:["a"]}]}; controls()',
+      ctx,
+    );
+    return $("primary").textContent;
+  };
+  assert.equal(label("2.0.0"), "Update");
+  assert.equal(label("1.0.0"), "Downgrade");
+  assert.equal(label("1.2.0"), "Update");
+});
+
+test("a reason after moved members ends each sentence once", () => {
+  const { $, reply, change } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "Also moves time to 1.1.0 in b.",
+    undo: "Undo is not offered: it could not be saved.",
+  });
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Also moves time to 1.1.0 in b. Undo is not offered: it could not be saved.",
+  );
+});
+
+test("a change that changed no file says so, without Undo", () => {
+  const { $, reply, change } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "",
+    undo: "Undo is not offered: no file changed.",
+    unchanged: true,
+  });
+  assert.equal($("lastText").textContent, "Nothing changed");
+  assert.equal($("undo").hidden, true);
+});
+
 test("only Available omits the group count for empty and populated lists", () => {
   const { ctx } = renderPanel();
   for (const rows of [[], [{ name: "serde" }]]) {

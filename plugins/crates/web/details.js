@@ -278,7 +278,11 @@ function controls() {
         true;
     $("target").hidden = local || Boolean(dep && !resolved);
     $("primary").hidden = local || Boolean(dep && !resolved);
-    $("primary").textContent = dep ? "Update lockfile" : "Add to workspace";
+    $("primary").textContent = !dep
+      ? "Add to workspace"
+      : primaryAction(dep, version) === "Downgrade"
+        ? "Downgrade"
+        : "Update";
     $("primary").title = "";
     $("primary").disabled =
       unavailable || !!busy || !version || version === dep?.version;

@@ -197,9 +197,17 @@ impl Panel {
                 self.pending = None;
                 self.confirmed = None;
                 self.sequence = self.sequence.wrapping_add(1);
-                let (plan, review) = changes::preview(&project, msg, self.sequence)?;
-                self.pending = Some(plan);
-                review
+                match changes::preview(&project, msg, self.sequence) {
+                    Ok((plan, review)) => {
+                        self.pending = Some(plan);
+                        review
+                    }
+                    // Still refused: the flag lets the page ask for the workspace change.
+                    Err(e) if e == changes::SHARED_REQUIREMENT => {
+                        serde_json::json!({"error":e,"sharedRequirement":true})
+                    }
+                    Err(e) => return Err(e),
+                }
             }
             "apply" => {
                 let confirmed = self.confirmed.take();

@@ -11,6 +11,7 @@ fn changed() -> (MockHost, Panel) {
     let result = apply(&h, &mut p, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(result["undo"], "");
+    assert_eq!(result["unchanged"], false);
     (h, p)
 }
 fn undo(h: &MockHost, p: &mut Panel) -> Outcome<Value> {
@@ -137,6 +138,7 @@ fn undo_is_not_offered_when_nothing_can_be_undone() {
     let plan = preview(&h, &mut p, update).unwrap();
     let reply = apply(&h, &mut p, &plan).unwrap();
     assert_eq!(reply["undo"], "Undo is not offered: no file changed.");
+    assert_eq!(reply["unchanged"], true);
     refused(&h, &mut p, NOTHING);
 
     let h = fixture();

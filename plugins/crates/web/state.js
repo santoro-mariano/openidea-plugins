@@ -20,6 +20,7 @@ const collapsed = new Set(["Transitive"]);
 const memberChanges = new Map();
 // What the footer says once the change being previewed is applied.
 let changeText = "",
+  workspaceChange,
   applied,
   reselect;
 const checked = (id) =>
@@ -43,10 +44,12 @@ function syncFooter() {
     !busy &&
     $("status").className !== "error";
 }
-function showChange(text, undoReason = "") {
+function showChange(text, undoReason = "", undoable = !undoReason) {
   $("lastChange").hidden = !text;
-  $("lastText").textContent = undoReason ? text + ". " + undoReason : text;
-  $("undo").hidden = Boolean(undoReason);
+  $("lastText").textContent = undoReason
+    ? text.replace(/\.$/, "") + ". " + undoReason
+    : text;
+  $("undo").hidden = !undoable;
   syncFooter();
 }
 let dateTimer,

@@ -52,6 +52,21 @@ function previewDependency(row, dep, remove, fields) {
         ? "update"
         : "upgrade"
       : "add";
+  // A version past an inherited requirement is the workspace's to change. The
+  // plugin knows when that is; this is what to ask for then.
+  workspaceChange =
+    action === "update" && fields.destination === "member"
+      ? {
+          ...fields,
+          name: row.name,
+          action,
+          key: dep.key,
+          destination: "root",
+          kind: "normal",
+          members: [],
+          features: [],
+        }
+      : undefined;
   changeText =
     row.name +
     (!dep ? " added" : changing ? " updated to " + version : " updated");
@@ -178,6 +193,11 @@ function report(msg) {
     showVersions(info, preferredVersion(selection, current()));
     features(versionsOnly);
   }
+  if (msg.sharedRequirement && workspaceChange) {
+    enqueue("preview", workspaceChange, true);
+    workspaceChange = undefined;
+    return;
+  }
   if (msg.preview) {
     applied = {
       quick: msg.quick === true,
@@ -195,7 +215,8 @@ function report(msg) {
       .filter(Boolean)
       .map((part) => part.replace(/\.$/, ""))
       .join(". ");
-    showChange(msg.moves ? text + "." : text, msg.undo);
+    if (msg.unchanged) showChange("Nothing changed", "", false);
+    else showChange(msg.moves ? text + "." : text, msg.undo);
   }
   if (msg.undone) showChange("");
   // A one-click change and Undo keep the list where it was. A failure shows its diff.

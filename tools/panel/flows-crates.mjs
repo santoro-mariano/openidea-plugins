@@ -67,6 +67,17 @@ const flows = {
     assert.equal(await dialogs(page), 1);
     assert.match(await dialog(page).locator("#title").innerText(), /embassy-rp/);
   },
+  async inherited(page) {
+    await page.selectOption("#scope", "firmware");
+    await settle(page);
+    await update(page, "embassy-rp");
+    assert.equal(await dialogs(page), 1, "the workspace change opens its review");
+    assert.match(await dialog(page).locator("#summary").innerText(), /firmware/);
+    await dialog(page).locator("#apply").click();
+    await settle(page);
+    assert.equal(await footer(page), "Changes applied");
+    assert.equal(await page.locator("#scope").inputValue(), "firmware");
+  },
   async remove(page) {
     await remove(page, "tokio");
     assert.equal(await dialogs(page), 1, "one click opens the confirmation");

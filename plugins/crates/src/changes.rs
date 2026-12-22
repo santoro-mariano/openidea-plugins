@@ -23,6 +23,8 @@ pub struct Plan {
     moves: String,
 }
 
+/// A member change that only the workspace declaration can make.
+pub const SHARED_REQUIREMENT: &str = "Change this shared requirement in the workspace Cargo.toml.";
 pub const EXPIRED: &str = "This preview expired. Preview the changes again.";
 
 #[derive(Deserialize, Default)]
@@ -423,9 +425,7 @@ impl Plan {
                     return Err("Cannot replace a path, Git or renamed dependency".into());
                 }
                 if existing.is_some_and(|d| d.shared) && !version.is_empty() {
-                    return Err(
-                        "Change this shared requirement in the workspace Cargo.toml.".into(),
-                    );
+                    return Err(SHARED_REQUIREMENT.into());
                 }
                 if action == "upgrade" && (existing.is_none() || version.is_empty()) {
                     return Err("Choose a version of an installed dependency".into());
@@ -576,9 +576,7 @@ impl Plan {
                     continue;
                 };
                 if dep.shared {
-                    return Err(
-                        "Change this shared requirement in the workspace Cargo.toml.".into(),
-                    );
+                    return Err(SHARED_REQUIREMENT.into());
                 }
                 if dep.target.is_some() {
                     return Err("Edit target-specific dependencies in Cargo.toml".into());
@@ -688,6 +686,7 @@ impl Plan {
             }
         }
         let after = self.snapshot(project);
+        let unchanged = after.as_ref() == Ok(&self.before);
         // Why Undo is not offered, empty when it is.
         let undo = match &after {
             Ok(after) if error.is_none() => self.keep(after),
@@ -700,7 +699,9 @@ impl Plan {
                 String::new()
             }
         };
-        if changes.is_empty() {
+        if unchanged && error.is_some() {
+            changes = "Every file is as it was before the change.".into();
+        } else if changes.is_empty() {
             changes = if output.is_empty() {
                 "No changes.".into()
             } else {
@@ -713,7 +714,7 @@ impl Plan {
             ""
         };
         let changes: String = changes.chars().take(60000).collect();
-        Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo}))
+        Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo,"unchanged":unchanged}))
     }
     /// Keeps what this apply changed, for one Undo.
     fn keep(&self, after: &Files) -> String {
@@ -779,7 +780,7 @@ impl Plan {
                 replace(project, path, expected, before)
             });
             if let Err(e) = restored {
-                problems.push(format!("Could not restore {path}. {e}"));
+                problems.push(format!("Could not restore {path}. {}", about(path, &e)));
             }
         }
         if !self.before.contains_key(LOCK) && project.exists(LOCK).unwrap_or(false) {
@@ -871,10 +872,10 @@ pub fn undo(project: &host::Project, task: &host::Task) -> Outcome<Value> {
     for (path, (before, after)) in record.files.iter().filter(|(_, (b, a))| b != a) {
         task.report(0, None, Some(&format!("Restoring {path}")));
         if let Err(e) = replace(project, path, after, before) {
-            let mut reason = format!("Could not undo {path}. {e}");
+            let mut reason = format!("Could not undo {path}. {}", about(path, &e));
             for (path, before, after) in written {
                 if let Err(e) = replace(project, path, before, after) {
-                    reason.push_str(&format!("\n{path} stays undone. {e}"));
+                    reason.push_str(&format!("\n{path} stays undone. {}", about(path, &e)));
                 }
             }
             return Err(reason);
@@ -905,9 +906,19 @@ fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {
 
 fn replace(project: &host::Project, path: &str, expected: &str, content: &str) -> Outcome<()> {
     if project.read_file(path).map_err(explain)? != expected {
-        return Err(format!("{path} changed during apply"));
+        return Err(format!("{path} {CHANGED}"));
     }
     project.write_file(path, content).map_err(explain)
+}
+
+const CHANGED: &str = "changed during apply";
+
+/// A reason that follows a sentence already naming `path`.
+fn about(path: &str, reason: &str) -> String {
+    match reason.strip_prefix(path) {
+        Some(rest) if rest.trim_start() == CHANGED => "It changed during apply.".into(),
+        _ => reason.into(),
+    }
 }
 
 impl Request {
@@ -991,7 +1002,7 @@ mod tests {
         let problems = plan.restore(&project, &BTreeSet::new(), &BTreeSet::new(), &task);
         assert_eq!(
             problems,
-            ["Could not restore Cargo.lock. Cargo.lock changed during apply"]
+            ["Could not restore Cargo.lock. It changed during apply."]
         );
         assert_eq!(project.read_file(LOCK).unwrap(), "edited by hand\n");
     }
