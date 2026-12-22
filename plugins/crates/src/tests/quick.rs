@@ -336,6 +336,80 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
 }
 
 #[test]
+fn a_patch_of_the_crate_opens_the_review() {
+    let shared_one = World {
+        root: "1",
+        a: Some((SHARED, &["1.1.0"])),
+        ..World::default()
+    };
+    let update = || change("upgrade", &["a"], "1.2.0");
+    let declare = json!({"action":"add","destination":"root","name":"sample","kind":"normal","members":[],"version":"1.2.0"});
+    let inline = "[patch.crates-io]\nsample = { path = '../sample' }\n";
+    let unused = "[[patch.unused]]\nname = 'sample'\nversion = '1.2.0'\n";
+    for (case, root, lock, msg, expected) in [
+        ("no patch", "", "", update(), true),
+        ("inline", inline, "", update(), false),
+        (
+            "a table",
+            "[patch.crates-io.sample]\npath = '../sample'\n",
+            "",
+            update(),
+            false,
+        ),
+        (
+            "dotted keys",
+            "[patch]\ncrates-io.sample.path = '../sample'\n",
+            "",
+            update(),
+            false,
+        ),
+        (
+            "the registry's address",
+            "[patch.'https://github.com/rust-lang/crates.io-index']\nsample = { path = '../sample' }\n",
+            "",
+            update(),
+            false,
+        ),
+        (
+            "another key",
+            "[patch.crates-io]\nmine = { package = 'sample', path = '../sample' }\n",
+            "",
+            update(),
+            false,
+        ),
+        (
+            "the second table",
+            "[patch.'https://example.org/index']\nother = { path = '../other' }\n[patch.crates-io]\nsample = { path = '../sample' }\n",
+            "",
+            update(),
+            false,
+        ),
+        ("only in Cargo.lock", "", unused, update(), false),
+        ("inherit", inline, "", inherit("1.1.0"), false),
+        ("install", inline, "", change("add", &["b"], "1.1.0"), false),
+        // What follows changes nothing that a patch could replace.
+        (
+            "another crate",
+            "[patch.crates-io]\nsample_utils = { path = '../utils' }\n",
+            "[[patch.unused]]\nname = 'sample_utils'\nversion = '1.2.0'\n",
+            update(),
+            true,
+        ),
+        ("features", inline, "", change("add", &["a"], ""), true),
+        ("declare", inline, "", declare, true),
+    ] {
+        let world = match case {
+            "declare" => World::default(),
+            _ => shared_one,
+        };
+        let h = world.build();
+        h.add_file(ROOT, &(read(&h, ROOT) + root));
+        h.add_file(LOCK, &(read(&h, LOCK) + lock));
+        assert_eq!(quick(&h, msg), expected, "{case}");
+    }
+}
+
+#[test]
 fn a_requirement_admits_one_line_or_more() {
     let max = format!("={}.0.0", u64::MAX);
     for (requirement, version, expected) in [

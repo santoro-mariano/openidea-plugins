@@ -311,6 +311,35 @@ fn packages_named(
         .collect()
 }
 
+/// Whether a patch can replace the crate when Cargo resolves next: the root
+/// manifest names it under `[patch]`, for any source, or Cargo.lock lists it as
+/// unused. A patch that is only in Cargo's configuration file is not seen until
+/// Cargo.lock lists it. A change can then apply at once, and when Cargo keeps
+/// another version the check after it fails and every file is restored.
+pub fn patched(files: &BTreeMap<String, String>, name: &str) -> Outcome<bool> {
+    let root = parse(&files[ROOT])?;
+    let sources = root.get("patch").and_then(Item::as_table_like);
+    let named = sources
+        .into_iter()
+        .flat_map(|sources| sources.iter())
+        .filter_map(|(_, crates)| crates.as_table_like())
+        .flat_map(|crates| crates.iter())
+        .any(|(key, entry)| {
+            key == name || entry.get("package").and_then(Item::as_str) == Some(name)
+        });
+    let Some(lock) = files.get(LOCK) else {
+        return Ok(named);
+    };
+    let lock = parse(lock)?;
+    let unused = lock.get("patch").and_then(|patch| patch.get("unused"));
+    let unused = unused.and_then(Item::as_array_of_tables);
+    Ok(named
+        || unused.is_some_and(|unused| {
+            let mut names = unused.iter().filter_map(|p| p.get("name")?.as_str());
+            names.any(|unused| unused == name)
+        }))
+}
+
 fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {
     let mut authors = BTreeMap::new();
     for package in packages {

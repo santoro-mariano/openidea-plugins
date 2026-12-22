@@ -334,9 +334,13 @@ impl Fixture {
     }
     /// Replaces crates.io's `sample` with a folder at this version.
     fn patch(&self, version: &str) {
+        self.add_patch(version);
+        self.cargo(&["generate-lockfile"]);
+    }
+    /// Only writes that patch, so Cargo.lock keeps the versions it has.
+    fn add_patch(&self, version: &str) {
         write_sample(&self.disk.dir.join("patched"), version);
         self.append(ROOT, "[patch.crates-io]\nsample = { path = 'patched' }\n");
-        self.cargo(&["generate-lockfile"]);
     }
     /// Does the same in Cargo's configuration file, which the panel does not read.
     fn patch_in_config(&self, version: &str) {
@@ -2649,4 +2653,81 @@ fn real_cargo_is_not_asked_to_move_a_patched_package() {
     let runs = f.host.process_runs();
     let updates: Vec<_> = runs.iter().filter(|run| run.args[0] == "update").collect();
     assert!(updates.is_empty(), "{updates:?}");
+}
+
+#[test]
+fn real_cargo_reviews_a_change_of_a_patched_crate() {
+    let own = "sample = '1.0'\n";
+    let install = |version| member("add", &["b"], version);
+    for (case, shared_req, a, b, msg, works) in [
+        ("an older install", "", own, "", install("1.0.0"), false),
+        ("a newer install", "", own, "", install("1.2.0"), false),
+        (
+            "an own entry",
+            "",
+            own,
+            own,
+            member("upgrade", &["b"], "1.2.0"),
+            false,
+        ),
+        ("the workspace", own, INHERIT, "", shared("1.2.0"), false),
+        ("the patched version", "", own, "", install("1.1.0"), true),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        f.patch("1.1.0");
+        let before = f.files();
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], false, "{case}: {plan}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        if works {
+            assert!(result["error"].is_null(), "{case}: {result}");
+            assert_eq!(f.locked(), ["1.1.0"], "{case}");
+            assert!(!disk(&f.host, LOCK).contains("source = "), "{case}");
+        } else {
+            error(&result);
+            assert_eq!(f.files(), before, "{case}");
+        }
+    }
+}
+
+/// Every package comes from crates.io, but the next resolve picks the patch.
+#[test]
+fn real_cargo_reviews_a_change_beside_an_unused_patch() {
+    let own = "sample = '1.0'\n";
+    for listed in [true, false] {
+        for (case, shared_req, a, msg) in [
+            ("own", "", own, member("upgrade", &["a"], "1.1.0")),
+            ("shared", own, INHERIT, shared("1.1.0")),
+        ] {
+            let mut f = Setup {
+                shared: shared_req,
+                a,
+                ..Setup::default()
+            }
+            .build();
+            f.add_patch("1.2.0");
+            if listed {
+                f.cargo(&["tree"]);
+            }
+            let lock = disk(&f.host, LOCK);
+            assert_eq!(lock.contains("[[patch.unused]]"), listed, "{case}");
+            assert_eq!(f.locked(), ["1.0.0"], "{case}");
+            let before = f.files();
+            let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+            assert_eq!(plan["quick"], false, "{case} {listed}: {plan}");
+            let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+            assert_eq!(
+                error(&result),
+                "Cargo kept sample 1.2.0 for a, not 1.1.0.",
+                "{case} {listed}"
+            );
+            assert_eq!(f.files(), before, "{case} {listed}");
+        }
+    }
 }

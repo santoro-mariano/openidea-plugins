@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
     Declaration, Dependency, LOCK, Locked, LockedVersions, REGISTRY, ROOT, admits, admitted,
-    disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, parse, same_line,
-    section,
+    disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, parse, patched,
+    same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -929,7 +929,8 @@ impl Plan {
     /// quick only when every other entry is sure to move with it or is not
     /// touched, and every selected entry uses a crates.io version that the new
     /// one can replace on its compatibility line. A new install also moves no
-    /// other member, and a pin that several members share is not replaced.
+    /// other member, a pin that several members share is not replaced, and no
+    /// patch can replace the crate.
     fn judge(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
         let Some(change) = &self.change else {
             return Ok(());
@@ -946,7 +947,13 @@ impl Plan {
         let not_newer = |v: &semver::Version| v.cmp_precedence(&new) != Ordering::Greater;
         let mut held = locked(&lock, &self.name);
         held.retain(|v| same_line(v, &new));
+        let patch = match change {
+            Change::Installs { .. } | Change::Expects { .. } => patched(&info.files, &self.name)?,
+            // Cargo resolves no new version for these.
+            Change::Declares { .. } | Change::Stays { .. } | Change::CargoPicks => false,
+        };
         self.quick = complete
+            && !patch
             && !others.iter().any(|(_, fate)| fate.needs_review())
             && new.pre.is_empty()
             && entries.iter().all(|e| {
