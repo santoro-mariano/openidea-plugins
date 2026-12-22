@@ -691,6 +691,11 @@ fn an_install_can_come_from_a_patch() {
             Value::Null,
         ),
         (
+            "a folder beside crates.io",
+            sample("1.1.0", "") + &sample("1.1.0", REG) + &member("b", "sample 1.1.0"),
+            Value::Null,
+        ),
+        (
             "only another member",
             mixed + &member("a", "sample 1.1.0") + &member("b", "sample 2.1.0"),
             json!("Cargo.lock does not show which sample version b uses."),
@@ -707,6 +712,53 @@ fn an_install_can_come_from_a_patch() {
         let plan = preview(&h, &mut p, change("add", &["b"], "1.1.0")).unwrap();
         let reply = apply(&h, &mut p, &plan).unwrap();
         assert_eq!(reply["error"], error, "{case}");
+    }
+}
+
+/// `a` lists 1.1.0 from Git and 2.1.0 from crates.io. The first is a patch,
+/// unless `a` names a Git source itself.
+#[test]
+fn a_git_entry_of_the_member_is_not_its_patch() {
+    let git = "git+https://example.org/sample";
+    let inherited = json!({"name":"sample","source":REG,"req":">=1, <3","features":[],"optional":false,"uses_default_features":true});
+    let own = json!({"name":"sample","rename":"own","kind":"dev","source":git,"req":"*","features":[],"optional":false,"uses_default_features":true});
+    for (owner, kept) in [("a", true), ("b", false)] {
+        let h = World {
+            root: ">=1, <3",
+            a: Some((SHARED, &[])),
+            ..World::default()
+        }
+        .build();
+        let packages = ["a", "b"].map(|name| {
+            let mut dependencies = vec![];
+            if name == "a" {
+                dependencies.push(inherited.clone());
+            }
+            if name == owner {
+                dependencies.push(own.clone());
+            }
+            json!({"id":name,"name":name,"version":"0.1.0","manifest_path":format!("/project/{name}/Cargo.toml"),"dependencies":dependencies})
+        });
+        process(
+            &h,
+            json!({"workspace_root":"/project","workspace_members":["a","b"],"packages":packages,"resolve":null}),
+            false,
+        );
+        h.add_file(
+            LOCK,
+            &format!(
+                "[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['sample 1.1.0', 'sample 2.1.0']\n[[package]]\nname='sample'\nversion='1.1.0'\nsource='{git}#0123'\n[[package]]\nname='sample'\nversion='2.1.0'\nsource='{REG}'\n"
+            ),
+        );
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, shared("1.1.0")).unwrap();
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        let expected = if kept {
+            json!("Cargo kept sample 2.1.0 for a, not 1.1.0.")
+        } else {
+            Value::Null
+        };
+        assert_eq!(reply["error"], expected, "{owner}");
     }
 }
 
