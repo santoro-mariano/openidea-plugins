@@ -90,6 +90,9 @@ fn search_uses_host_http_without_a_process() {
 use openidea_plugin::{HttpResponse, ProcessOutput, mock::MockHost};
 use workspace::{LOCK, ROOT};
 
+mod real_cargo;
+pub use real_cargo::{sync_in, sync_out};
+
 const ROOT_TEXT: &str = "[workspace]\r\nmembers=['a','b']\r\n[workspace.dependencies]\r\nsample='1'\r\nunused={git='https://example.org'}\r\n";
 const A: &str = "[dependencies]\nsample.workspace=true\nsample_utils = '1'\n";
 const REG: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -913,4 +916,14 @@ fn local_audit_handles_findings_and_missing_tools() {
         call(&h, &mut p, json!({"op":"workspace"})).unwrap()["audit"],
         json!({"sample@1.0.0-beta.1":["RUSTSEC-2020-0001 · Example"]})
     );
+}
+
+#[test]
+fn compatible_versions() {
+    let cases: Vec<(String, String, bool)> =
+        serde_json::from_str(include_str!("tests/version-lines.json")).unwrap();
+    for (a, b, same) in cases {
+        let parse = |v: &str| semver::Version::parse(v).unwrap();
+        assert_eq!(changes::same_line(&parse(&a), &parse(&b)), same, "{a} {b}");
+    }
 }

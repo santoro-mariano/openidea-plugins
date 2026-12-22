@@ -1,7 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use toml_edit::{DocumentMut, InlineTable, Item};
-use workspace::{LOCK, ROOT, inherits, parse, section};
+use workspace::{Declaration, Dependency, LOCK, ROOT, inherits, locked, parse, section};
 
 type Files = BTreeMap<String, String>;
 #[derive(Default)]
@@ -12,6 +12,10 @@ pub struct Plan {
     before: Files,
     edits: Files,
     commands: Vec<Vec<String>>,
+    /// Manifests that `cargo add` or `cargo remove` writes.
+    writes: BTreeSet<String>,
+    /// Crate and version to lock once the commands have resolved a new requirement.
+    precise: Option<(String, semver::Version)>,
 }
 
 #[derive(Deserialize, Default)]
@@ -100,6 +104,9 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
             args.push("--dry-run".into());
             output.push(cargo(project, &args)?.stderr.trim().to_owned());
         }
+    }
+    if let Some((name, version)) = &plan.precise {
+        output.push(format!("$ cargo update -p {name} --precise {version}"));
     }
     let names: BTreeMap<_, _> = info.members.iter().map(|(m, p)| (p, m.as_str())).collect();
     let files: BTreeMap<_, _> = plan
@@ -298,13 +305,7 @@ impl Plan {
                         && !d.version.is_empty()
                         && !d.version.contains(',') =>
                 {
-                    self.commands.push(words(&[
-                        "update",
-                        "-p",
-                        &format!("{name}@{}", d.version),
-                        "--precise",
-                        version,
-                    ]));
+                    self.shared_update(info, d, version)?;
                     review.summary = "Update Cargo.lock for ".to_owned()
                         + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
                 }
@@ -386,9 +387,7 @@ impl Plan {
             {
                 return Err("Choose a registry version".into());
             }
-            self.commands
-                .push(words(&["update", "-p", name, "--precise", version]));
-            return Ok(());
+            return self.member_update(info, r, &refs);
         }
         for member in &r.members {
             let mut matches = refs
@@ -441,7 +440,77 @@ impl Plan {
             }
             cmd.extend(words(&["-p", member]));
             self.commands.push(cmd);
+            self.writes.insert(info.members[member].clone());
         }
+        if action == "upgrade" {
+            self.lock_later(name, version)?;
+        }
+        Ok(())
+    }
+    fn shared_update(&mut self, info: &Workspace, d: &Declaration, version: &str) -> Outcome<()> {
+        let Some(requirement) = new_requirement(&d.req, version)? else {
+            self.commands
+                .push(precise(&format!("{}@{}", d.name, d.version), version));
+            return Ok(());
+        };
+        self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
+        self.lock_later(&d.name, version)
+    }
+    /// Moves each member's own entry to `version`: through its requirement when
+    /// that does not admit the version, else through the lockfile alone.
+    fn member_update(
+        &mut self,
+        info: &Workspace,
+        r: &Request,
+        refs: &[&Dependency],
+    ) -> Outcome<()> {
+        let (name, version) = (r.name.as_str(), r.version.as_str());
+        let mut installed = BTreeSet::new();
+        for member in &r.members {
+            for dep in refs
+                .iter()
+                .filter(|d| d.member == *member && d.kind == r.kind)
+            {
+                let Some(requirement) = new_requirement(&dep.req, version)? else {
+                    installed.insert(dep.version.as_str());
+                    continue;
+                };
+                if dep.shared {
+                    return Err(
+                        "Change this shared requirement in the workspace Cargo.toml.".into(),
+                    );
+                }
+                if dep.target.is_some() {
+                    return Err("Edit target-specific dependencies in Cargo.toml".into());
+                }
+                if dep.key != name {
+                    return Err("Cannot replace a path, Git or renamed dependency".into());
+                }
+                let mut cmd = words(&["add", &format!("{name}@{requirement}")]);
+                if r.kind != "normal" {
+                    cmd.push(format!("--{}", r.kind));
+                }
+                cmd.extend(words(&["-p", member]));
+                self.commands.push(cmd);
+                self.writes.insert(info.members[member].clone());
+            }
+        }
+        if !self.writes.is_empty() {
+            return self.lock_later(name, version);
+        }
+        for from in installed {
+            let spec = if from.is_empty() || from.contains(',') {
+                name.to_owned()
+            } else {
+                format!("{name}@{from}")
+            };
+            self.commands.push(precise(&spec, version));
+        }
+        Ok(())
+    }
+    fn lock_later(&mut self, name: &str, version: &str) -> Outcome<()> {
+        let version = semver::Version::parse(version).map_err(|_| "Invalid version")?;
+        self.precise = Some((name.into(), version));
         Ok(())
     }
     fn add_root(&mut self, info: &Workspace, name: &str, fields: InlineTable) -> Outcome<()> {
@@ -480,6 +549,17 @@ impl Plan {
             for cmd in &self.commands {
                 output.push_str(&cargo(project, cmd)?.stderr);
             }
+            if let Some((name, version)) = &self.precise {
+                let lock = project.read_file(LOCK).map_err(explain)?;
+                let from = locked(&lock, name, version)?.ok_or_else(|| {
+                    format!("Cargo locked no {name} version compatible with {version}.")
+                })?;
+                let version = version.to_string();
+                if from != version {
+                    let cmd = precise(&format!("{name}@{from}"), &version);
+                    output.push_str(&cargo(project, &cmd)?.stderr);
+                }
+            }
             Ok(())
         })();
         let mut error = result.err();
@@ -510,6 +590,49 @@ impl Plan {
         }
         Ok(files)
     }
+}
+
+/// Whether Cargo treats the two versions as compatible, so it keeps only one.
+pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
+    a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
+}
+
+/// `None` when `requirement` already admits `version`, else the one to write.
+fn new_requirement(requirement: &str, version: &str) -> Outcome<Option<String>> {
+    let accepted = semver::VersionReq::parse(requirement)
+        .map_err(|_| format!("Cannot read the requirement {requirement}."))?;
+    let parsed = semver::Version::parse(version).map_err(|_| "Invalid version")?;
+    Ok((!accepted.matches(&parsed)).then(|| {
+        if requirement.trim_start().starts_with('=') {
+            format!("={version}")
+        } else {
+            version.into()
+        }
+    }))
+}
+
+fn set_requirement(doc: &mut DocumentMut, key: &str, requirement: &str) -> Outcome<bool> {
+    let entry = doc
+        .get_mut("workspace")
+        .and_then(|w| w.get_mut("dependencies"))
+        .and_then(|d| d.get_mut(key))
+        .ok_or("Missing workspace declaration")?;
+    let slot = if entry.is_str() {
+        Some(entry)
+    } else {
+        entry.get_mut("version")
+    };
+    let value = slot
+        .and_then(Item::as_value_mut)
+        .ok_or("Missing workspace requirement")?;
+    let decor = value.decor().clone();
+    *value = requirement.into();
+    *value.decor_mut() = decor;
+    Ok(true)
+}
+
+fn precise(spec: &str, version: &str) -> Vec<String> {
+    words(&["update", "-p", spec, "--precise", version])
 }
 
 fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {

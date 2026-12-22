@@ -1,4 +1,5 @@
 use super::*;
+use changes::same_line;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
@@ -205,6 +206,22 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
         }
     }
     Ok(locked)
+}
+
+/// The crates.io version of `name` in the lockfile that is compatible with `version`.
+pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Option<String>> {
+    let doc = parse(text)?;
+    let packages = doc.get("package").and_then(Item::as_array_of_tables);
+    Ok(packages
+        .into_iter()
+        .flat_map(|packages| packages.iter())
+        .filter(|p| {
+            p.get("source").and_then(Item::as_str) == Some(REGISTRY)
+                && p.get("name").and_then(Item::as_str) == Some(name)
+        })
+        .filter_map(|p| p.get("version").and_then(Item::as_str))
+        .find(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, version)))
+        .map(str::to_owned))
 }
 
 fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {

@@ -109,7 +109,11 @@ fn explain(error: Error) -> String {
 
 fn cargo(project: &host::Project, args: &[String]) -> Outcome<openidea_plugin::ProcessOutput> {
     let cmd = host::Command::new("cargo").args(args.iter().cloned());
+    #[cfg(test)]
+    tests::sync_out();
     let out = host::run_captured(&cmd, Some(project), None, None).map_err(explain)?;
+    #[cfg(test)]
+    tests::sync_in(args);
     if out.status != Some(0) {
         return Err(if out.stderr.is_empty() {
             "Cargo failed.".into()
