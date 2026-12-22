@@ -364,6 +364,13 @@ fn a_patch_of_the_crate_opens_the_review() {
             false,
         ),
         (
+            "an inline source",
+            "[patch]\ncrates-io = { sample = { path = '../sample' } }\n",
+            "",
+            update(),
+            false,
+        ),
+        (
             "the registry's address",
             "[patch.'https://github.com/rust-lang/crates.io-index']\nsample = { path = '../sample' }\n",
             "",
