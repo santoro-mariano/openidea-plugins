@@ -126,6 +126,8 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
         root: "1",
         ..World::default()
     };
+    let mut other_key = inherit("1.2.0");
+    other_key["key"] = json!("other");
     vec![
         ("shared compatible", shared_one, shared("1.2.0"), true),
         ("shared breaking", shared_one, shared("2.0.0"), false),
@@ -225,6 +227,37 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
             change("add", &["b"], ""),
             false,
         ),
+        (
+            "install directly, the locked one",
+            shared_one,
+            change("add", &["b"], "1.1.0"),
+            true,
+        ),
+        (
+            "install directly, newer",
+            shared_one,
+            change("add", &["b"], "1.2.0"),
+            false,
+        ),
+        (
+            "install directly, older",
+            shared_one,
+            change("add", &["b"], "1.0.0"),
+            false,
+        ),
+        (
+            "install directly, pre-release",
+            shared_one,
+            change("add", &["b"], "1.2.0-beta.1"),
+            false,
+        ),
+        (
+            "install directly, another line",
+            shared_one,
+            change("add", &["b"], "2.0.0"),
+            true,
+        ),
+        ("inherit, another key", unused, other_key, false),
         ("removal", direct, change("remove", &["a"], ""), false),
         (
             "membership",
@@ -247,10 +280,12 @@ fn quick(h: &MockHost, msg: Value) -> Value {
 
 #[test]
 fn only_safe_changes_skip_the_review() {
-    for (case, world, msg, expected) in cases() {
-        let h = world.build();
-        assert_eq!(quick(&h, msg), expected, "{case}");
-    }
+    let wrong: Vec<_> = cases()
+        .into_iter()
+        .filter(|(_, world, msg, expected)| quick(&world.build(), msg.clone()) != *expected)
+        .map(|(case, ..)| case)
+        .collect();
+    assert_eq!(wrong, [""; 0]);
 }
 
 #[test]
@@ -261,6 +296,11 @@ fn a_change_names_the_members_it_moves() {
     };
     let level = World {
         a: Some(("^1", &["1.1.0"])),
+        ..World::default()
+    };
+    let beside = World {
+        root: "1",
+        a: Some((SHARED, &["1.1.0"])),
         ..World::default()
     };
     let both_shared = World {
@@ -286,6 +326,18 @@ fn a_change_names_the_members_it_moves() {
             "Also moves sample to 1.1.0 in a.",
         ),
         (level, change("add", &["b"], "1.1.0"), true, ""),
+        (
+            beside,
+            change("add", &["b"], "1.2.0"),
+            false,
+            "Also moves sample to 1.2.0 in a.",
+        ),
+        (
+            beside,
+            change("add", &["b"], "1.0.0"),
+            false,
+            "Also moves sample to 1.0.0 in a.",
+        ),
         (
             both_shared,
             shared("1.1.0"),

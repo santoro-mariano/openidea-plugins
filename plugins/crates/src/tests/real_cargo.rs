@@ -71,6 +71,7 @@ struct Setup {
     shared: &'static str,
     a: &'static str,
     b: &'static str,
+    lock: &'static str,
     mock_lock: bool,
     write: bool,
 }
@@ -80,6 +81,7 @@ impl Default for Setup {
             shared: "",
             a: "",
             b: "",
+            lock: "1.0.0",
             mock_lock: true,
             write: true,
         }
@@ -87,7 +89,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// A workspace with members `a` and `b`, its 1.x `sample` locked at 1.0.0.
+    /// A workspace with members `a` and `b`, its 1.x `sample` locked at `lock`.
     fn build(self) -> Fixture {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let target = manifest_dir.join("../../target");
@@ -144,7 +146,7 @@ impl Setup {
             .unwrap()
             .contains("version = \"1.2.0\"")
         {
-            run(&["update", "-p", "sample@1.2.0", "--precise", "1.0.0"]);
+            run(&["update", "-p", "sample@1.2.0", "--precise", self.lock]);
         }
         let mut paths = vec![ROOT, "a/Cargo.toml", "b/Cargo.toml"];
         if self.mock_lock {
@@ -446,6 +448,32 @@ fn real_cargo_failure_restores_every_file() {
             );
         }
     }
+}
+
+#[test]
+fn real_cargo_direct_install_beside_a_declaration_is_reviewed() {
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        lock: "1.1.0",
+        ..Setup::default()
+    }
+    .build();
+    assert_eq!(f.locked(), ["1.1.0"]);
+    let before = f.files();
+    let plan = preview(&f.host, &mut f.panel, member("add", &["b"], "1.0.0")).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    assert_eq!(plan["moves"], "Also moves sample to 1.0.0 in a.");
+    assert_eq!(
+        call(
+            &f.host,
+            &mut f.panel,
+            json!({"op":"apply","token":plan["token"]})
+        )
+        .unwrap_err(),
+        "Confirm this change in the review first."
+    );
+    assert_eq!(f.files(), before);
 }
 
 #[test]

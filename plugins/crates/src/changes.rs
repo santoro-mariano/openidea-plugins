@@ -17,10 +17,46 @@ pub struct Plan {
     writes: BTreeMap<usize, String>,
     /// Crate and version to lock once the commands have resolved a new requirement.
     precise: Option<(String, semver::Version)>,
+    /// What the change does to the versions of one crate. Without it the review opens.
+    effect: Option<Effect>,
     /// The change may apply without the review dialog, unless a cooldown is set.
     quick: bool,
     /// The sentence that names who else the change moves.
     moves: String,
+}
+
+/// What a change of one crate writes, recorded by the code that builds the change.
+#[derive(Default)]
+struct Effect {
+    name: String,
+    /// The version that will be installed, empty when nothing tells. `None`: it stays.
+    version: Option<String>,
+    entries: Vec<Entry>,
+    /// The members that get the crate.
+    gains: BTreeSet<String>,
+}
+/// A dependency entry the change writes or moves.
+struct Entry {
+    /// The member that holds it, or `None` for the workspace declaration.
+    member: Option<String>,
+    requirement: String,
+    installed: String,
+}
+impl Entry {
+    fn own(d: &Dependency) -> Self {
+        Self {
+            member: Some(d.member.clone()),
+            requirement: d.req.clone(),
+            installed: d.version.clone(),
+        }
+    }
+    fn workspace(d: &Declaration) -> Self {
+        Self {
+            member: None,
+            requirement: d.req.clone(),
+            installed: d.version.clone(),
+        }
+    }
 }
 
 /// A member change that only the workspace declaration can make.
@@ -95,9 +131,7 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         "membership" => plan.membership(&info, &req, &mut review)?,
         _ => plan.dependency(&info, &req, &mut review)?,
     }
-    if matches!(req.action.as_str(), "add" | "update" | "upgrade") {
-        plan.judge(&info, &req)?;
-    }
+    plan.judge(&info)?;
     if !plan.moves.is_empty() {
         let space = if review.summary.is_empty() { "" } else { ". " };
         review.summary = review.summary.trim_end_matches('.').to_owned() + space + &plan.moves;
@@ -290,10 +324,19 @@ impl Plan {
         }
         let destination = r.destination.as_deref().unwrap_or("member");
         let key = r.key.as_deref().unwrap_or(name);
-        let declaration = info
-            .workspace_deps
-            .iter()
-            .find(|d| d.key == key && d.name == name);
+        // A member entry is always written under the crate's own name.
+        let declaration = info.workspace_deps.iter().find(|d| {
+            if destination == "root" {
+                d.key == key && d.name == name
+            } else {
+                d.key == name
+            }
+        });
+        let mut effect = Effect {
+            name: name.into(),
+            version: (!version.is_empty()).then(|| version.clone()),
+            ..Default::default()
+        };
         let verb = match action {
             "update" | "upgrade" => "Update",
             "add" if version.is_empty() => "Configure",
@@ -315,6 +358,7 @@ impl Plan {
                     self.add_root(info, name, r.fields(false))?;
                     review.summary =
                         "Declare at the workspace root only. No members will opt in.".into();
+                    self.effect = Some(effect);
                 }
                 ("update", Some(d), false)
                     if d.registry
@@ -323,6 +367,8 @@ impl Plan {
                         && !d.version.contains(',') =>
                 {
                     self.shared_update(info, d, version)?;
+                    effect.entries.push(Entry::workspace(d));
+                    self.effect = Some(effect);
                     review.summary = "Update Cargo.lock for ".to_owned()
                         + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
                 }
@@ -350,8 +396,7 @@ impl Plan {
             .map(|d| d.member.clone())
             .collect();
         let shared = destination == "workspace";
-        let existing_root = info.workspace_deps.iter().find(|d| d.key == name);
-        if shared || (action == "add" && !version.is_empty() && existing_root.is_some()) {
+        if shared || (action == "add" && !version.is_empty() && declaration.is_some()) {
             if action != "add"
                 || version.is_empty()
                 || refs
@@ -371,7 +416,7 @@ impl Plan {
                 r.members.join(", ")
             );
             if shared {
-                if let Some(d) = existing_root {
+                if let Some(d) = declaration {
                     if !d.registry || d.name != name {
                         return Err(
                             "Cannot inherit a different source or renamed dependency".into()
@@ -387,6 +432,8 @@ impl Plan {
                     review
                         .summary
                         .push_str(&format!(". Using existing workspace requirement {}", d.req));
+                    effect.version = Some(d.version.clone());
+                    effect.entries.push(Entry::workspace(d));
                 } else {
                     let mut root = r.fields(false);
                     root.remove("features");
@@ -399,6 +446,8 @@ impl Plan {
                     Ok(true)
                 })?;
             }
+            effect.gains.extend(r.members.iter().cloned());
+            self.effect = Some(effect);
             return Ok(());
         }
         if action == "update" {
@@ -410,7 +459,9 @@ impl Plan {
             {
                 return Err("Choose a registry version".into());
             }
-            return self.member_update(info, r, &refs);
+            self.member_update(info, r, &refs, &mut effect)?;
+            self.effect = Some(effect);
+            return Ok(());
         }
         for member in &r.members {
             let mut matches = refs
@@ -457,6 +508,12 @@ impl Plan {
                 if !r.features.is_empty() {
                     cmd.extend(words(&["--features", &r.features.join(", ")]));
                 }
+                match existing {
+                    Some(d) => effect.entries.push(Entry::own(d)),
+                    None => {
+                        effect.gains.insert(member.clone());
+                    }
+                }
                 cmd
             };
             if r.kind != "normal" {
@@ -470,49 +527,29 @@ impl Plan {
         if action == "upgrade" {
             self.lock_later(name, version)?;
         }
+        if action != "remove" {
+            self.effect = Some(effect);
+        }
         Ok(())
     }
     fn skips_review(&self) -> bool {
         self.quick && matches!(Cooldown::read(), Ok(None))
     }
-    /// Judges a change by what it moves in the workspace, never by its action's
-    /// name alone: it is quick only when nothing goes back, leaves its
-    /// compatibility line or reaches a member that was not asked for.
-    fn judge(&mut self, info: &Workspace, r: &Request) -> Outcome<()> {
-        let name = r.name.as_str();
-        let root = r.destination.as_deref() == Some("root");
-        let mine: Vec<_> = info
-            .deps
-            .iter()
-            .filter(|d| d.name == name && d.kind == r.kind && r.members.contains(&d.member))
-            .collect();
-        let has_it = |member: &String| mine.iter().any(|d| d.member == *member);
-        let lacking = r.action == "add" && !r.members.iter().all(has_it);
-        let key = r.key.as_deref().unwrap_or(name);
-        let declaration = info
-            .workspace_deps
-            .iter()
-            .find(|d| d.key == key && d.name == name);
-        let inherited = declaration.filter(|_| {
-            r.action == "add"
-                && !root
-                && (r.destination.as_deref() == Some("workspace") || !r.version.is_empty())
-        });
-        // The requirement and the installed version of each entry that changes.
-        let entries: Vec<_> = match declaration {
-            Some(d) if root => vec![(d.req.as_str(), d.version.as_str())],
-            _ => mine
-                .iter()
-                .map(|d| (d.req.as_str(), d.version.as_str()))
-                .collect(),
-        };
-        let chosen = inherited.map_or(r.version.as_str(), |d| d.version.as_str());
-        if chosen.is_empty() && inherited.is_none() {
-            // Features alone: the version stays.
-            self.quick = !lacking && entries.iter().all(|(req, _)| plain(req));
+    /// Judges a change by the effect its builder recorded, the lockfile and the
+    /// workspace, never by the request: it is quick only when nothing goes back,
+    /// leaves its compatibility line or reaches a member that was not asked for.
+    fn judge(&mut self, info: &Workspace) -> Outcome<()> {
+        let Some(effect) = &self.effect else {
             return Ok(());
-        }
-        let (Ok(new), Some(lock)) = (semver::Version::parse(chosen), info.files.get(LOCK)) else {
+        };
+        let name = effect.name.as_str();
+        let Some(version) = &effect.version else {
+            // Features alone: the version stays.
+            self.quick =
+                effect.gains.is_empty() && effect.entries.iter().all(|e| plain(&e.requirement));
+            return Ok(());
+        };
+        let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
             return Ok(());
         };
         let held: Vec<_> = locked(lock, name, &new)?
@@ -526,24 +563,31 @@ impl Plan {
             .map(|(_, text)| text.as_str())
             .collect();
         self.quick = new.pre.is_empty()
-            && inherited.is_none_or(|d| plain(&d.req))
-            && entries.iter().all(|(req, installed)| {
-                plain(req)
-                    && semver::Version::parse(installed)
+            && effect.entries.iter().all(|e| {
+                plain(&e.requirement)
+                    && semver::Version::parse(&e.installed)
                         .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
             })
             && held.iter().all(|(v, _)| not_newer(v))
-            && !(lacking && !old.is_empty());
+            && (effect.gains.is_empty() || old.is_empty());
         // Declaring at the root alone resolves nothing, so it moves nobody.
-        if old.is_empty() || (root && r.action == "add") {
+        let resolves = !(effect.entries.is_empty() && effect.gains.is_empty());
+        if old.is_empty() || !resolves {
             return Ok(());
         }
+        let asked = |member: &String| {
+            effect.gains.contains(member)
+                || effect
+                    .entries
+                    .iter()
+                    .any(|e| e.member.as_ref() == Some(member))
+        };
         let others: BTreeSet<_> = info
             .deps
             .iter()
             .filter(|d| {
                 d.name == name
-                    && !r.members.contains(&d.member)
+                    && !asked(&d.member)
                     && d.version.split(", ").any(|v| old.contains(&v))
             })
             .map(|d| d.member.as_str())
@@ -572,6 +616,7 @@ impl Plan {
         info: &Workspace,
         r: &Request,
         refs: &[&Dependency],
+        effect: &mut Effect,
     ) -> Outcome<()> {
         let (name, version) = (r.name.as_str(), r.version.as_str());
         let mut installed = BTreeSet::new();
@@ -580,6 +625,7 @@ impl Plan {
                 .iter()
                 .filter(|d| d.member == *member && d.kind == r.kind)
             {
+                effect.entries.push(Entry::own(dep));
                 let Some(requirement) = new_requirement(&dep.req, version)? else {
                     installed.insert(dep.version.as_str());
                     continue;
