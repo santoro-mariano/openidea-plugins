@@ -281,6 +281,33 @@ fn preview_with_another_pin(c: &mut Criterion) {
     });
 }
 
+/// The workspace shares the crate and one member pins it, so both change.
+fn preview_workspace_update_with_another_pin(c: &mut Criterion) {
+    let mut project = project();
+    let (_, root) = &mut project.files[0];
+    *root = root.replace("shared00 = \"1\"", "shared00 = \"=1.0.0\"");
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"=1.0.0\"");
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    for member in 0..MEMBERS {
+        metadata["packages"][member]["dependencies"][0]["req"] = json!("=1.0.0");
+    }
+    project.metadata = metadata.to_string();
+    let name = "preview workspace update with another pin";
+    c.bench_function(name, |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &update());
+                let summary = reply["summary"].as_str().unwrap();
+                assert!(summary.contains("from =1.0.0 to =2.0.0"), "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// One own and one inherited entry, with a feature for both.
 fn preview_own_and_inherited(c: &mut Criterion) {
     let mut project = project();
@@ -415,6 +442,7 @@ criterion_group!(
     preview_removal,
     preview_update,
     preview_with_another_pin,
+    preview_workspace_update_with_another_pin,
     preview_own_and_inherited,
     apply_and_undo,
     update_two_pins,

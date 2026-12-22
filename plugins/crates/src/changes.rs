@@ -722,7 +722,7 @@ impl Plan {
                         && !d.version.is_empty()
                         && !d.version.contains(',') =>
                 {
-                    let rewritten = self.shared_update(info, d, version)?;
+                    let rewritten = new_requirement(&d.req, version)?;
                     let inheritors: Vec<_> = d.inheritors.iter().map(String::as_str).collect();
                     let lock = format!("Cargo.lock for {}.", inheritors.join(", "));
                     review.summary = match &rewritten {
@@ -734,7 +734,7 @@ impl Plan {
                     };
                     review.names_inheritors = true;
                     let entry = Entry {
-                        rewritten,
+                        rewritten: rewritten.clone(),
                         ..Entry::workspace(d)
                     };
                     let change = Change::Installs {
@@ -743,6 +743,8 @@ impl Plan {
                         gains: vec![],
                     };
                     self.record(info, change, review)?;
+                    let adds = take_along(info, version, &mut review.others);
+                    self.shared_update(info, d, version, rewritten, adds)?;
                 }
                 ("update", Some(d), false) if d.version.contains(',') => {
                     return Err(format!(
@@ -1020,21 +1022,27 @@ impl Plan {
         self.moves = moves.join(" ");
         Ok(())
     }
-    /// Moves the workspace's version and returns the requirement it had to write.
+    /// Moves the workspace's version: writes the shared requirement when it has to
+    /// change, and the members' own ones that block it.
     fn shared_update(
         &mut self,
         info: &Workspace,
         d: &Declaration,
         version: &str,
-    ) -> Outcome<Option<String>> {
-        let Some(requirement) = new_requirement(&d.req, version)? else {
+        rewritten: Option<String>,
+        adds: Vec<Add>,
+    ) -> Outcome<()> {
+        if rewritten.is_none() && adds.is_empty() {
             self.commands
                 .push(precise(&format!("{}@{}", d.name, d.version), version));
-            return Ok(None);
-        };
-        self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
+            return Ok(());
+        }
+        if let Some(requirement) = rewritten {
+            self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
+        }
+        self.add_all(adds);
         self.requirements = true;
-        Ok(Some(requirement))
+        Ok(())
     }
     /// Changes the chosen entries together, whatever their order. `cargo add`
     /// gives an own entry its requirement and choices. An inherited one keeps
@@ -1291,6 +1299,14 @@ impl Plan {
         let changes: String = changes.chars().take(60000).collect();
         Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo,"unchanged":unchanged}))
     }
+    /// Whether the entry has the version, of those `found` for it. The lockfile
+    /// lists a member's versions, not which entry uses which.
+    fn has_version(&self, entry: &Use, found: &[semver::Version], new: &semver::Version) -> bool {
+        let another = |u: &Use| {
+            !std::ptr::eq(u, entry) && u.member == entry.member && admits(&u.requirement, new)
+        };
+        found.contains(new) && (found.len() == 1 || !self.uses.iter().any(another))
+    }
     /// Makes sure that every entry that was promised the chosen version has it.
     /// Cargo may have locked another one that the requirement admits: that one is
     /// moved once, when it is a version the review was about. Fails otherwise.
@@ -1306,17 +1322,11 @@ impl Plan {
         let name = &self.name;
         let left = change.versions_left();
         let mut moved = BTreeSet::new();
-        for (place, entry) in self.uses.iter().enumerate().filter(|(_, u)| u.promised) {
+        for entry in self.uses.iter().filter(|u| u.promised) {
             loop {
                 let lock = disk_text(project, LOCK)?;
                 let found = entry.found(name, &locked_versions(&lock)?);
-                // The lockfile lists a member's versions, not which entry uses which.
-                let shares = |(other, u): (usize, &Use)| {
-                    other != place && u.member == entry.member && admits(&u.requirement, &new)
-                };
-                if found.contains(&new)
-                    && (found.len() == 1 || !self.uses.iter().enumerate().any(shares))
-                {
+                if self.has_version(entry, &found, &new) {
                     break;
                 }
                 let from = found.iter().find(|v| {
@@ -1871,6 +1881,46 @@ mod tests {
                 .map(|(member, fate)| (member.to_owned(), fate))
                 .collect();
             assert_eq!(fates(version, rewritten, uses), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_version_of_another_section_is_not_enough() {
+        let lock = locked_versions(
+            &["1.1.0", "2.0.0"]
+                .map(|v| {
+                    format!("[[package]]\nname = 'sample'\nversion = '{v}'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n")
+                })
+                .into_iter()
+                .chain(["[[package]]\nname = 'a'\nversion = '0.1.0'\ndependencies = ['sample 1.1.0', 'sample 2.0.0']\n".into()])
+                .collect::<String>(),
+        )
+        .unwrap();
+        for (requirement, member, other, version, expected) in [
+            (">=1, <3", "a", "^1", "2.0.0", true),
+            (">=1, <3", "a", "^1", "1.1.0", false),
+            (">=1, <3", "b", "^1", "1.1.0", true),
+            // Only one of the two fits its requirement, whatever the other uses.
+            ("^1", "a", ">=1", "1.1.0", true),
+            ("^2", "a", "^1", "1.1.0", false),
+        ] {
+            let entry = |member: &str, requirement: &str| Use {
+                member: member.into(),
+                package: "0.1.0".into(),
+                requirement: requirement.into(),
+                promised: true,
+            };
+            let plan = Plan {
+                uses: vec![entry("a", requirement), entry(member, other)],
+                ..Default::default()
+            };
+            let found = plan.uses[0].found("sample", &lock);
+            let new = version.parse().unwrap();
+            assert_eq!(
+                plan.has_version(&plan.uses[0], &found, &new),
+                expected,
+                "{requirement} beside {other} of {member}: {version}"
+            );
         }
     }
 
