@@ -172,6 +172,8 @@ struct Review {
     title: String,
     summary: String,
     inheritors: BTreeSet<String>,
+    /// Members the summary names as moving, so it does not repeat them.
+    named: BTreeSet<String>,
     confirmation: Option<&'static str>,
 }
 
@@ -219,10 +221,10 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         "membership" => plan.membership(&info, &req, &mut review)?,
         _ => plan.dependency(&info, &req, &mut review)?,
     }
-    plan.judge(&info)?;
-    if !plan.moves.is_empty() {
+    let moves = plan.judge(&info, &review.named)?;
+    if !moves.is_empty() {
         let space = if review.summary.is_empty() { "" } else { ". " };
-        review.summary = review.summary.trim_end_matches('.').to_owned() + space + &plan.moves;
+        review.summary = review.summary.trim_end_matches('.').to_owned() + space + &moves;
     }
     let mut output = vec![];
     if !plan.edits.is_empty() {
@@ -460,13 +462,21 @@ impl Plan {
                         && !d.version.contains(',') =>
                 {
                     let rewritten = self.shared_update(info, d, version)?;
+                    let inheritors: Vec<_> = d.inheritors.iter().map(String::as_str).collect();
+                    let lock = format!("Cargo.lock for {}.", inheritors.join(", "));
+                    review.summary = match &rewritten {
+                        Some(new) => format!(
+                            "Change the workspace requirement of {name} from {} to {new} and update {lock}",
+                            d.req
+                        ),
+                        None => format!("Update {lock}"),
+                    };
+                    review.named.clone_from(&d.inheritors);
                     effect.entries.push(Entry {
                         rewritten,
                         ..Entry::workspace(d)
                     });
                     self.effect = Some(effect);
-                    review.summary = "Update Cargo.lock for ".to_owned()
-                        + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
                 }
                 ("update", Some(d), false) if d.version.contains(',') => {
                     return Err(format!(
@@ -594,19 +604,20 @@ impl Plan {
     /// workspace, never by the request: it is quick only when nothing goes back,
     /// leaves its compatibility line, reaches a member that was not asked for or
     /// replaces a pin that several members share.
-    fn judge(&mut self, info: &Workspace) -> Outcome<()> {
+    /// Returns who else moves, without the members in `named`.
+    fn judge(&mut self, info: &Workspace, named: &BTreeSet<String>) -> Outcome<String> {
         let Some(effect) = &self.effect else {
-            return Ok(());
+            return Ok(String::new());
         };
         let name = effect.name.as_str();
         let Some(version) = &effect.version else {
             // Features alone: the version stays.
             self.quick =
                 effect.gains.is_empty() && effect.entries.iter().all(|e| plain(&e.requirement));
-            return Ok(());
+            return Ok(String::new());
         };
         let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
-            return Ok(());
+            return Ok(String::new());
         };
         let held: Vec<_> = locked(lock, name, &new)?
             .into_iter()
@@ -631,7 +642,7 @@ impl Plan {
         // Declaring at the root alone resolves nothing, so it moves nobody.
         let resolves = !(effect.entries.is_empty() && effect.gains.is_empty());
         if old.is_empty() || !resolves {
-            return Ok(());
+            return Ok(String::new());
         }
         let asked = |member: &String| {
             effect.gains.contains(member)
@@ -640,7 +651,7 @@ impl Plan {
                     .iter()
                     .any(|e| e.member.as_ref() == Some(member))
         };
-        let others: BTreeSet<_> = info
+        let mut others: BTreeSet<_> = info
             .deps
             .iter()
             .filter(|d| {
@@ -650,13 +661,20 @@ impl Plan {
             })
             .map(|d| d.member.as_str())
             .collect();
-        if !others.is_empty() {
-            let others = others.into_iter().collect::<Vec<_>>().join(", ");
-            self.moves = format!("Also moves {name} to {new} in {others}.");
-        } else if info.used_by_dependencies(name, &old) {
+        let sentence = |members: &BTreeSet<&str>| {
+            if members.is_empty() {
+                return String::new();
+            }
+            let members: Vec<_> = members.iter().copied().collect();
+            format!("Also moves {name} to {new} in {}.", members.join(", "))
+        };
+        if others.is_empty() && info.used_by_dependencies(name, &old) {
             self.moves = format!("Dependencies of dependencies move to {name} {new} too.");
+            return Ok(self.moves.clone());
         }
-        Ok(())
+        self.moves = sentence(&others);
+        others.retain(|member| !named.contains(*member));
+        Ok(sentence(&others))
     }
     /// Moves the workspace's version and returns the requirement it had to write.
     fn shared_update(

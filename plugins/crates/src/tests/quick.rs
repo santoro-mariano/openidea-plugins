@@ -415,10 +415,13 @@ fn a_change_names_the_members_it_moves() {
     ] {
         let h = world.build();
         let mut p = Panel::default();
+        // The summary of a workspace update has named the inheriting members already.
+        let named = msg["destination"] == "root";
         let plan = preview(&h, &mut p, msg).unwrap();
         assert_eq!(plan["quick"], expected_quick, "{plan}");
         assert_eq!(plan["moves"], moves);
-        assert!(plan["summary"].as_str().unwrap().ends_with(moves), "{plan}");
+        let summary = plan["summary"].as_str().unwrap();
+        assert!(named || summary.ends_with(moves), "{plan}");
         // The fake Cargo resolves nothing, so only a change that needs no lock step ends well.
         let reply = apply(&h, &mut p, &plan).unwrap();
         if reply["error"].is_null() {
@@ -426,6 +429,37 @@ fn a_change_names_the_members_it_moves() {
         } else {
             assert_eq!(reply["moves"], "");
         }
+    }
+}
+
+#[test]
+fn a_workspace_update_says_what_it_writes() {
+    let inherits: Entry = Some((SHARED, &["1.0.0"]));
+    let own: Entry = Some(("^1", &["1.0.0"]));
+    for (root, b, summary) in [
+        (
+            "~1.0",
+            inherits,
+            "Change the workspace requirement of sample from ~1.0 to ~1.1.0 and update Cargo.lock for a, b.",
+        ),
+        ("1.0", inherits, "Update Cargo.lock for a, b."),
+        (
+            "1.0",
+            own,
+            "Update Cargo.lock for a. Also moves sample to 1.1.0 in b.",
+        ),
+    ] {
+        let h = World {
+            root,
+            a: inherits,
+            b,
+            ..World::default()
+        }
+        .build();
+        let plan = preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap();
+        assert_eq!(plan["summary"], summary);
+        // The footer of a one-click change has no other list.
+        assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in a, b.");
     }
 }
 
