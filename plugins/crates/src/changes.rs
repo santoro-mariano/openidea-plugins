@@ -326,6 +326,12 @@ impl Plan {
                     review.summary = "Update Cargo.lock for ".to_owned()
                         + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
                 }
+                ("update", Some(d), false) if d.version.contains(',') => {
+                    return Err(format!(
+                        "{name} has several installed versions in this workspace ({}), so there is no single one to update. Narrow its requirement in the root Cargo.toml until one remains, then try again.",
+                        d.version
+                    ));
+                }
                 _ => return Err("Choose a new declaration or a resolved workspace update.".into()),
             }
             return Ok(());
@@ -425,16 +431,19 @@ impl Plan {
                     return Err("Cannot replace a path, Git or renamed dependency".into());
                 }
                 if existing.is_some_and(|d| d.shared) && !version.is_empty() {
-                    return Err(SHARED_REQUIREMENT.into());
+                    return Err(mixed(&refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
                 }
                 if action == "upgrade" && (existing.is_none() || version.is_empty()) {
                     return Err("Choose a version of an installed dependency".into());
                 }
-                let exact = action == "add" || existing.is_some_and(|d| d.req.starts_with('='));
+                let pin = match existing {
+                    _ if action == "add" => "=",
+                    Some(d) => operator(&d.req),
+                    None => "",
+                };
                 let mut spec = name.to_owned();
                 if !version.is_empty() {
-                    spec.push_str(if exact { "@=" } else { "@" });
-                    spec.push_str(version);
+                    spec.push_str(&format!("@{pin}{version}"));
                 }
                 let mut cmd = words(&[
                     "add",
@@ -576,7 +585,7 @@ impl Plan {
                     continue;
                 };
                 if dep.shared {
-                    return Err(SHARED_REQUIREMENT.into());
+                    return Err(mixed(refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
                 }
                 if dep.target.is_some() {
                     return Err("Edit target-specific dependencies in Cargo.toml".into());
@@ -813,13 +822,36 @@ fn new_requirement(requirement: &str, version: &str) -> Outcome<Option<String>> 
     let accepted = semver::VersionReq::parse(requirement)
         .map_err(|_| format!("Cannot read the requirement {requirement}."))?;
     let parsed = semver::Version::parse(version).map_err(|_| "Invalid version")?;
-    Ok((!accepted.matches(&parsed)).then(|| {
-        if requirement.trim_start().starts_with('=') {
-            format!("={version}")
-        } else {
-            version.into()
-        }
-    }))
+    Ok((!accepted.matches(&parsed)).then(|| format!("{}{version}", operator(requirement))))
+}
+
+/// The pin a rewritten requirement keeps: `=` or `~`, and nothing for the rest.
+fn operator(requirement: &str) -> &'static str {
+    match requirement.trim_start().chars().next() {
+        Some('=') => "=",
+        Some('~') => "~",
+        _ => "",
+    }
+}
+
+/// What to tell the user when the chosen members have their own entries and
+/// inherited ones: that asks for two different changes.
+fn mixed(refs: &[&Dependency], r: &Request) -> Option<String> {
+    let members = |shared: bool| {
+        let names: BTreeSet<_> = refs
+            .iter()
+            .filter(|d| d.shared == shared && d.kind == r.kind && r.members.contains(&d.member))
+            .map(|d| d.member.as_str())
+            .collect();
+        names.into_iter().collect::<Vec<_>>().join(", ")
+    };
+    let (own, inherited) = (members(false), members(true));
+    (!own.is_empty() && !inherited.is_empty()).then(|| {
+        format!(
+            "These members have their own version of {}: {own}. These inherit it from the workspace: {inherited}. Select only one of the two groups.",
+            r.name
+        )
+    })
 }
 
 fn set_requirement(doc: &mut DocumentMut, key: &str, requirement: &str) -> Outcome<bool> {

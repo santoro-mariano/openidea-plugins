@@ -404,3 +404,53 @@ fn an_expired_preview_says_so() {
     assert_eq!(apply(&h, &mut new, &plan).unwrap_err(), expired);
     assert_eq!(read(&h, ROOT), ROOT_TEXT);
 }
+
+#[test]
+fn a_selection_of_own_and_inherited_entries_says_how_to_split_it() {
+    let own_first = World {
+        root: "1.0",
+        a: Some(("1.0", &["1.0.0"])),
+        b: Some((SHARED, &["1.0.0"])),
+        ..World::default()
+    };
+    let own_last = World {
+        root: "1.0",
+        a: Some((SHARED, &["1.0.0"])),
+        b: Some(("1.0", &["1.0.0"])),
+        ..World::default()
+    };
+    // The page names the action from the first entry it finds.
+    for (world, action, own, inherited) in [
+        (own_first, "upgrade", "a", "b"),
+        (own_last, "update", "b", "a"),
+    ] {
+        let h = world.build();
+        let error = preview(
+            &h,
+            &mut Panel::default(),
+            change(action, &["a", "b"], "2.0.0"),
+        )
+        .expect_err(action);
+        assert_eq!(
+            error,
+            format!(
+                "These members have their own version of sample: {own}. These inherit it from the workspace: {inherited}. Select only one of the two groups."
+            )
+        );
+    }
+}
+
+#[test]
+fn a_workspace_update_over_several_installed_versions_names_them() {
+    let h = World {
+        root: ">=1",
+        a: Some((SHARED, &["1.0.0"])),
+        b: Some((SHARED, &["2.0.0"])),
+        ..World::default()
+    }
+    .build();
+    assert_eq!(
+        preview(&h, &mut Panel::default(), shared("3.0.0")).unwrap_err(),
+        "sample has several installed versions in this workspace (1.0.0, 2.0.0), so there is no single one to update. Narrow its requirement in the root Cargo.toml until one remains, then try again."
+    );
+}

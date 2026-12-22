@@ -121,7 +121,7 @@ the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
 features are declared on those members. Standalone packages have no arrow.
 
-Update adjusts the member requirement, preserving exact pins. Remove affects
+Update adjusts the member requirement, preserving `=` and `~` pins. Remove affects
 only the selected members.
 
 Updating an inherited dependency within the shared requirement changes only
@@ -130,7 +130,7 @@ the requirement in the root manifest:
 
 - Every member that inherits the dependency gets the new requirement.
 - A member with its own entry keeps that entry.
-- An `=` pin stays a pin. A `~` requirement becomes a plain version.
+- An `=` pin stays a pin, and a `~` requirement stays a `~` requirement.
 
 A newer compatible version outside an `=` or `~` requirement applies in one
 click, and the footer names the members that move. A breaking or older version

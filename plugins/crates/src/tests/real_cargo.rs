@@ -237,6 +237,8 @@ fn real_cargo_shared_breaking_update() {
             "=2.0.0",
         ),
         ("sample = '1.0' # keep\n", "1.1.0", "1.0"),
+        // A tilde pin stays one, and Cargo still installs the chosen version.
+        ("sample = '~1.0' # keep\n", "1.1.0", "~1.1.0"),
         ("sample = '1.0' # keep\n", "3.0.0-beta.1", "3.0.0-beta.1"),
     ] {
         let mut f = Setup {
@@ -285,6 +287,20 @@ fn real_cargo_shared_breaking_update() {
         let result = f.change(member(action, &["a"], chosen));
         assert!(result["error"].is_null(), "{action} {chosen}: {result}");
         assert_eq!(f.locked(), [chosen], "{action}");
+    }
+
+    // A member's own tilde pin, on both paths a member change can take.
+    for action in ["upgrade", "update"] {
+        let mut f = Setup {
+            a: "sample = '~1.0'\n",
+            ..Setup::default()
+        }
+        .build();
+        let result = f.change(member(action, &["a"], "1.1.0"));
+        assert!(result["error"].is_null(), "{action}: {result}");
+        let manifest = read(&f.host, "a/Cargo.toml");
+        assert!(manifest.contains(r#""~1.1.0""#), "{action}: {manifest}");
+        assert_eq!(f.locked(), ["1.1.0"], "{action}");
     }
 }
 

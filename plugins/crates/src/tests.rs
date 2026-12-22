@@ -557,7 +557,11 @@ fn root_package_alias_removal_preserves_direct_and_unrelated_keys() {
 }
 #[test]
 fn direct_upgrade_keeps_pin_policy() {
-    for (req, expected) in [("^1", "sample@2.0.0"), ("=1.0.0", "sample@=2.0.0")] {
+    for (req, expected) in [
+        ("^1", "sample@2.0.0"),
+        ("=1.0.0", "sample@=2.0.0"),
+        ("~1.2", "sample@~2.0.0"),
+    ] {
         let h = fixture();
         h.add_file("a/Cargo.toml", &format!("[dependencies]\nsample='{req}'"));
         let mut m = metadata();
