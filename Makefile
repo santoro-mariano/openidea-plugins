@@ -16,6 +16,7 @@ pio: check-versions
 check: check-versions
 	python3 -m unittest discover -s tools
 	node --test tools/panel/test-*.mjs
+	node tools/panel/bench-crates.mjs --once
 	rustfmt --edition 2024 --check tools/panel/bridge.rs
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
