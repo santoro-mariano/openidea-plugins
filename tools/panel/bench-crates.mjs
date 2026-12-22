@@ -1,11 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import { runInContext, createContext } from "node:vm";
+import { loadPanel, panelScripts } from "./crates-page.mjs";
 
 const MEMBERS = 40;
 const SHARED = 60;
 const SAMPLES = 50;
-const web = new URL("../../plugins/crates/web/", import.meta.url);
 
 function element(tag) {
   return {
@@ -41,10 +40,7 @@ function loadPage() {
       querySelector: () => element("svg"),
     },
   });
-  const html = readFileSync(new URL("index.html", web), "utf8");
-  for (const [, name] of html.matchAll(/<script src="([^"]+)"/g))
-    if (name !== "bridge.js")
-      runInContext(readFileSync(new URL(name, web), "utf8"), context);
+  loadPanel(context, ["catalog.js", ...panelScripts()]);
   return { context, $ };
 }
 

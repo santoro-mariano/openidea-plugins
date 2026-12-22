@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
+import { loadPanel, panelScripts } from "./crates-page.mjs";
 
 function panel() {
   const elements = new Map(),
@@ -33,18 +34,8 @@ function panel() {
       ctx.report({ busy: op });
     },
   };
-  const src = readFileSync(
-    new URL("../../plugins/crates/web/app.js", import.meta.url),
-    "utf8",
-  );
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
-  runInNewContext(src + "\nlist = () => {};", ctx);
+  loadPanel(ctx, ["catalog.js", ...panelScripts()]);
+  runInNewContext("list = () => {};", ctx);
   const type = (value, isComposing = false) => {
     $("query").value = value;
     $("query").oninput({ isComposing });
@@ -160,11 +151,7 @@ function renderPanel() {
     URL,
     openidea: { postMessage: (msg) => sent.push(msg) },
   };
-  const src = readFileSync(
-    new URL("../../plugins/crates/web/app.js", import.meta.url),
-    "utf8",
-  );
-  runInNewContext(src, ctx);
+  loadPanel(ctx);
   return { ctx, $, sent };
 }
 
