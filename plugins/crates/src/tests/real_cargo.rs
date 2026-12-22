@@ -378,6 +378,30 @@ fn real_cargo_failure_restores_every_file() {
     }
     drop(denied);
 
+    // The first command fails, so the second member's manifest was never Cargo's:
+    // a hand edit made meanwhile stays.
+    let mut f = two().build();
+    let before = f.files();
+    f.fail_add_for("a");
+    f.after(|host, args| {
+        if args[0] == "add" && changes_files(args) {
+            let text = read(host, "b/Cargo.toml");
+            host.add_file("b/Cargo.toml", &format!("{text}# by hand\n"));
+        }
+    });
+    let result = f.change(upgrade());
+    assert!(
+        error(&result).contains("Could not restore b/Cargo.toml."),
+        "{result}"
+    );
+    assert_eq!(
+        read(&f.host, "b/Cargo.toml"),
+        format!("{}# by hand\n", before[2])
+    );
+    assert_eq!(read(&f.host, "a/Cargo.toml"), before[1]);
+    assert_eq!(read(&f.host, LOCK), before[3]);
+    drop(f);
+
     // A lockfile that did not exist stays, and one that cannot be read keeps Cargo's text.
     for created in [true, false] {
         let mut f = Setup {

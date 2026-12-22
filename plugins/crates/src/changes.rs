@@ -13,8 +13,8 @@ pub struct Plan {
     before: Files,
     edits: Files,
     commands: Vec<Vec<String>>,
-    /// Manifests that `cargo add` or `cargo remove` writes.
-    writes: BTreeSet<String>,
+    /// The manifest each `cargo add` or `cargo remove` writes, by its place in `commands`.
+    writes: BTreeMap<usize, String>,
     /// Crate and version to lock once the commands have resolved a new requirement.
     precise: Option<(String, semver::Version)>,
     /// The change may apply without the review dialog, unless a cooldown is set.
@@ -454,8 +454,9 @@ impl Plan {
                 cmd.push(format!("--{}", r.kind));
             }
             cmd.extend(words(&["-p", member]));
+            self.writes
+                .insert(self.commands.len(), info.members[member].clone());
             self.commands.push(cmd);
-            self.writes.insert(info.members[member].clone());
         }
         if action == "upgrade" {
             self.lock_later(name, version)?;
@@ -590,8 +591,9 @@ impl Plan {
                     cmd.push(format!("--{}", r.kind));
                 }
                 cmd.extend(words(&["-p", member]));
+                self.writes
+                    .insert(self.commands.len(), info.members[member].clone());
                 self.commands.push(cmd);
-                self.writes.insert(info.members[member].clone());
             }
         }
         if !self.writes.is_empty() {
@@ -649,12 +651,17 @@ impl Plan {
         }
         let mut written = BTreeSet::new();
         let mut output = String::new();
+        // What Cargo may have written: the lockfile once a command has started,
+        // and a manifest once a command that names it has.
+        let mut cargos = BTreeSet::new();
         let result: Outcome<()> = (|| {
             for (path, content) in &self.edits {
                 replace(project, path, &self.before[path], content)?;
                 written.insert(path);
             }
-            for cmd in &self.commands {
+            for (place, cmd) in self.commands.iter().enumerate() {
+                cargos.insert(LOCK);
+                cargos.extend(self.writes.get(&place).map(String::as_str));
                 output.push_str(&run(project, cmd, task)?);
             }
             if let Some((name, version)) = &self.precise {
@@ -675,7 +682,7 @@ impl Plan {
         })();
         let mut error = result.err();
         if let Some(reason) = &mut error {
-            for problem in self.restore(project, &written, task) {
+            for problem in self.restore(project, &written, &cargos, task) {
                 reason.push('\n');
                 reason.push_str(&problem);
             }
@@ -709,6 +716,7 @@ impl Plan {
         &self,
         project: &host::Project,
         written: &BTreeSet<&String>,
+        cargos: &BTreeSet<&str>,
         task: &host::Task,
     ) -> Vec<String> {
         task.report(0, None, Some("Restoring files"));
@@ -716,7 +724,9 @@ impl Plan {
             .before
             .iter()
             .filter(|(path, _)| {
-                path.as_str() == LOCK || self.writes.contains(*path) || written.contains(path)
+                path.as_str() == LOCK
+                    || written.contains(path)
+                    || self.writes.values().any(|named| named == *path)
             })
             .map(|(path, before)| (path, before, project.read_file(path).map_err(explain)))
             .collect();
@@ -726,10 +736,16 @@ impl Plan {
                 continue;
             }
             task.report(0, None, Some(&format!("Restoring {path}")));
-            // Cargo's own writes are known only from the file; ours from the plan.
+            // Cargo's writes are known only from the file. Any other file must
+            // still hold our own text, or it was edited by hand.
             let restored = current.and_then(|current| {
-                let ours = self.edits.get(path).filter(|_| !self.writes.contains(path));
-                replace(project, path, ours.unwrap_or(&current), before)
+                let ours = self.edits.get(path).unwrap_or(before);
+                let expected = if cargos.contains(path.as_str()) {
+                    &current
+                } else {
+                    ours
+                };
+                replace(project, path, expected, before)
             });
             if let Err(e) = restored {
                 problems.push(format!("Could not restore {path}. {e}"));
@@ -888,4 +904,29 @@ fn remove_uses(parent: &mut Item, key: &str) -> bool {
         changed |= remove(parent, section, key, true);
     }
     changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openidea_plugin::mock::MockHost;
+
+    #[test]
+    fn a_lockfile_no_command_touched_stays_as_edited() {
+        let h = MockHost::install().with_capabilities(&["project.read", "project.write"]);
+        h.set_project_root(Some("/project"));
+        h.add_file(LOCK, "edited by hand\n");
+        let plan = Plan {
+            before: Files::from([(LOCK.into(), "before\n".into())]),
+            ..Default::default()
+        };
+        let project = h.invocation().project().unwrap();
+        let task = host::begin_task("Apply", false);
+        let problems = plan.restore(&project, &BTreeSet::new(), &BTreeSet::new(), &task);
+        assert_eq!(
+            problems,
+            ["Could not restore Cargo.lock. Cargo.lock changed during apply"]
+        );
+        assert_eq!(project.read_file(LOCK).unwrap(), "edited by hand\n");
+    }
 }
