@@ -1925,6 +1925,38 @@ mod tests {
     }
 
     #[test]
+    fn the_lockfile_is_checked_with_the_new_requirements() {
+        let info = workspace(&[
+            ("a", "^1", "1.0.0"),
+            ("b", "=1.0.0", "1.0.0"),
+            ("c", "^1", "1.0.0"),
+        ]);
+        let change = Change::Installs {
+            version: "1.1.0".into(),
+            entries: vec![Entry {
+                rewritten: Some("1.1.0".into()),
+                ..Entry::own(&info.deps[0])
+            }],
+            gains: vec!["b".into()],
+        };
+        let others = vec![(&info.deps[1], Fate::Updates("=1.1.0".into()))];
+        let uses = uses(&info, "sample", Some(&change), &others);
+        let uses: Vec<_> = uses
+            .iter()
+            .map(|u| (u.member.as_str(), u.requirement.as_str(), u.promised))
+            .collect();
+        assert_eq!(
+            uses,
+            [
+                ("a", "1.1.0", true),
+                ("b", "=1.1.0", false),
+                ("c", "^1", false),
+                ("b", "=1.1.0", true),
+            ]
+        );
+    }
+
+    #[test]
     fn an_inherited_install_promises_no_move() {
         let info = workspace(&[("a", "^1", "1.0.0")]);
         let change = Change::Expects {
