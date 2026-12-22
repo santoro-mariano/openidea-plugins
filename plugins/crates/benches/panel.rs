@@ -332,6 +332,59 @@ fn preview_own_and_inherited(c: &mut Criterion) {
     });
 }
 
+/// The root patches one crate, and one member has an open range of another, so
+/// the change reads every requirement, the patches and Cargo.lock.
+fn preview_beside_a_patch(c: &mut Criterion) {
+    let mut project = project();
+    let (_, root) = &mut project.files[0];
+    root.push_str("\n[patch.crates-io]\nshared01 = { path = \"../shared01\" }\n");
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \">=1\"");
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    metadata["packages"][0]["dependencies"][0]["req"] = json!(">=1");
+    project.metadata = metadata.to_string();
+    let message = json!({"op":"preview","action":"update","destination":"root","name":"shared00",
+        "version":"1.1.0","members":[],"kind":"normal"});
+    c.bench_function("preview beside a patch", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                assert_eq!(reply["quick"], false, "{reply}");
+                let moves = reply["moves"].as_str().unwrap();
+                assert!(
+                    moves.ends_with("may also move shared00 in member00."),
+                    "{reply}"
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
+/// Every crate of the workspace, each named with its source.
+fn preview_update_all(c: &mut Criterion) {
+    let project = project();
+    let specs: Vec<_> = (0..SHARED).map(|i| format!("shared{i:02}@1.0.0")).collect();
+    let message = json!({"op":"preview","action":"updateAll","scope":"","specs":specs});
+    let last = format!("-p {REGISTRY}#shared{:02}@1.0.0", SHARED - 1);
+    c.bench_function("preview update all", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                assert!(
+                    reply["preview"].as_str().unwrap().contains(&last),
+                    "{reply}"
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Applies the previewed update, confirmed as the review dialog does.
 fn apply(host: &MockHost, panel: &mut Panel, plan: &Value) -> Value {
     let confirmed = format!("review:apply:{}", plan["token"].as_str().unwrap());
@@ -444,6 +497,8 @@ criterion_group!(
     preview_with_another_pin,
     preview_workspace_update_with_another_pin,
     preview_own_and_inherited,
+    preview_beside_a_patch,
+    preview_update_all,
     apply_and_undo,
     update_two_pins,
     failed_apply

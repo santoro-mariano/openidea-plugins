@@ -102,23 +102,53 @@ const rowsDrawn = () =>
     ["item", "dependencyRow"].includes(node.className),
   ).length;
 
+// The review of an update of every crate, each named with its source.
+function commandOutput() {
+  const source = "registry+https://github.com/rust-lang/crates.io-index#";
+  const names = Array.from({ length: SHARED }, (_, i) => "shared" + i);
+  return [
+    "$ cargo update " +
+      names.map((name) => `-p ${source}${name}@1.0.0`).join(" "),
+    ...names.map((name) => `    Updating ${name} v1.0.0 -> v1.1.0`),
+  ].join("\n");
+}
+
+// `run` returns the check of its result, which is not timed.
+function measure(label, run) {
+  const times = [];
+  for (let i = 0; i < (once ? 1 : SAMPLES); i++) {
+    const start = performance.now();
+    const check = run();
+    times.push(performance.now() - start);
+    check();
+  }
+  if (once) return;
+  times.sort((a, b) => a - b);
+  console.log(
+    `${label}: median ${times[SAMPLES >> 1].toFixed(3)} ms, ` +
+      `min ${times[0].toFixed(3)} ms (${SAMPLES} runs)`,
+  );
+}
+
 for (const [label, scope] of [
   ["workspace", ":workspace"],
   ["all members", ""],
   ["one member", "member00"],
 ]) {
   $("scope").value = scope;
-  const times = [];
-  for (let i = 0; i < (once ? 1 : SAMPLES); i++) {
-    const start = performance.now();
+  measure("list() " + label, () => {
     context.list();
-    times.push(performance.now() - start);
-    assert.equal(rowsDrawn(), SHARED, "rows drawn for " + label);
-  }
-  if (once) continue;
-  times.sort((a, b) => a - b);
-  console.log(
-    `list() ${label}: median ${times[SAMPLES >> 1].toFixed(3)} ms, ` +
-      `min ${times[0].toFixed(3)} ms (${SAMPLES} runs)`,
-  );
+    return () => assert.equal(rowsDrawn(), SHARED, "rows drawn for " + label);
+  });
 }
+
+const review = { window: {} };
+loadPanel(review, ["review.js"]);
+const output = commandOutput();
+measure("highlightCargo()", () => {
+  const tokens = review.highlightCargo(output);
+  return () => {
+    const crates = tokens.filter((token) => token.kind === "crate");
+    assert.equal(crates.length, SHARED * 2, "crates colored");
+  };
+});
