@@ -583,7 +583,7 @@ test("a change that changed no file says so, without Undo", () => {
     diff: "d",
     error: null,
     moves: "",
-    undo: "Undo is not offered: no file changed.",
+    undo: "",
     unchanged: true,
   });
   assert.equal($("lastText").textContent, "Nothing changed");
@@ -638,6 +638,10 @@ test("the Undo button and its text follow the workspace reply", () => {
   page.reply({ diff: "d", undone: true });
   page.reply(workspace(false));
   page.shows("", false);
+  // Undone here, then changed elsewhere: the title from before is no longer the last.
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows(unknown, true);
 
   page = start();
   page.apply({}, "Remove time?");
