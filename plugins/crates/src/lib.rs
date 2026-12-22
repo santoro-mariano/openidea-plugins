@@ -104,6 +104,7 @@ mod changes;
 mod cooldown;
 use cooldown::Cooldown;
 mod registry;
+mod store;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -205,6 +206,10 @@ impl Panel {
                 let plan = self.pending.take().ok_or(changes::EXPIRED)?;
                 let task = host::begin_task("Apply Cargo changes", false);
                 plan.apply(&project, &msg["token"], confirmed.as_deref(), &task)?
+            }
+            "undo" => {
+                let task = host::begin_task("Undo Cargo changes", false);
+                changes::undo(&project, &task)?
             }
             "cancel" => {
                 self.pending = None;

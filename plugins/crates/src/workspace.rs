@@ -113,7 +113,7 @@ pub fn section(kind: &str) -> Outcome<&'static str> {
 pub fn parse(text: &str) -> Outcome<DocumentMut> {
     text.parse::<DocumentMut>().map_err(|e| e.to_string())
 }
-fn normalize(s: &str) -> String {
+pub fn normalize(s: &str) -> String {
     let p = s.replace('\\', "/");
     let p = p.strip_prefix("//?/").unwrap_or(&p).trim_end_matches('/');
     if let Some(rest) = p.strip_prefix("UNC/") {

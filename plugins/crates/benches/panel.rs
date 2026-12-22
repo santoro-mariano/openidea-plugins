@@ -77,7 +77,8 @@ fn project() -> Project {
 }
 
 fn host(project: &Project) -> MockHost {
-    let host = MockHost::install().with_capabilities(&["project.read", "process:cargo"]);
+    let host =
+        MockHost::install().with_capabilities(&["project.read", "process:cargo", "project.write"]);
     host.set_project_root(Some("/project"));
     for (path, text) in &project.files {
         host.add_file(path, text);
@@ -89,9 +90,29 @@ fn host(project: &Project) -> MockHost {
             stdout: metadata.clone(),
             stderr: String::new(),
         }),
-        _ => Err(Error::Failed("not installed".into())),
+        "audit" => Err(Error::Failed("not installed".into())),
+        _ => Ok(ProcessOutput {
+            status: Some(0),
+            stdout: String::new(),
+            stderr: String::new(),
+        }),
     });
     host
+}
+
+/// The reply to one request, of those the panel has sent so far.
+fn send(host: &MockHost, panel: &mut Panel, message: &Value) -> Value {
+    panel
+        .handle(
+            "crates",
+            ViewEvent::Message(message.to_string()),
+            &host.invocation(),
+        )
+        .unwrap();
+    let replies = host.view_messages();
+    let reply = &replies.last().unwrap().1;
+    let body = reply.strip_prefix('>').unwrap_or_else(|| panic!("{reply}"));
+    serde_json::from_str(body.split_once('\n').unwrap().0).unwrap()
 }
 
 fn request(c: &mut Criterion, name: &str, message: Value) {
@@ -130,5 +151,101 @@ fn preview_removal(c: &mut Criterion) {
     );
 }
 
-criterion_group!(benches, load_workspace, preview_removal);
+/// A breaking update of a shared crate: the requirement is rewritten.
+fn update() -> Value {
+    json!({"op":"preview","action":"update","destination":"root","name":"shared00",
+        "version":"2.0.0","members":[],"kind":"normal"})
+}
+
+fn preview_update(c: &mut Criterion) {
+    let project = project();
+    c.bench_function("preview update", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &update());
+                assert!(
+                    reply["preview"]
+                        .as_str()
+                        .unwrap()
+                        .contains("--precise 2.0.0")
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
+/// Applies the previewed update, confirmed as the review dialog does.
+fn apply(host: &MockHost, panel: &mut Panel, plan: &Value) -> Value {
+    let confirmed = format!("review:apply:{}", plan["token"].as_str().unwrap());
+    panel
+        .handle(
+            "cargo-review",
+            ViewEvent::Message(confirmed),
+            &host.invocation(),
+        )
+        .unwrap();
+    send(host, panel, &json!({"op":"apply","token":plan["token"]}))
+}
+
+fn planned(project: &Project) -> (MockHost, Panel, Value) {
+    let host = host(project);
+    let mut panel = Panel::default();
+    let plan = send(&host, &mut panel, &update());
+    (host, panel, plan)
+}
+
+/// The lockfile already holds the new line, so the lock step finds it.
+fn apply_and_undo(c: &mut Criterion) {
+    let mut project = project();
+    let (_, lock) = project.files.last_mut().unwrap();
+    lock.push_str(&format!(
+        "[[package]]\nname = \"shared00\"\nversion = \"2.0.0\"\nsource = \"{REGISTRY}\"\n"
+    ));
+    c.bench_function("apply and undo", |bencher| {
+        bencher.iter_batched(
+            || planned(&project),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(applied["error"].is_null(), "{applied}");
+                assert_eq!(applied["undo"], "");
+                let undone = send(&host, &mut panel, &json!({"op":"undo"}));
+                assert_eq!(undone["undone"], true);
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
+/// Nothing resolves the new line, so the apply fails and restores the manifest.
+fn failed_apply(c: &mut Criterion) {
+    let project = project();
+    c.bench_function("failed apply", |bencher| {
+        bencher.iter_batched(
+            || planned(&project),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(
+                    applied["error"].as_str().unwrap().contains("locked no"),
+                    "{applied}"
+                );
+                assert_eq!(applied["diff"], "No changes.");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
+criterion_group!(
+    benches,
+    load_workspace,
+    preview_removal,
+    preview_update,
+    apply_and_undo,
+    failed_apply
+);
 criterion_main!(benches);

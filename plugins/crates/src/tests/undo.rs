@@ -1,0 +1,183 @@
+//! Undo of the last applied change, kept in the plugin's private folder.
+use super::*;
+
+const NOTHING: &str = "There is nothing to undo.";
+
+/// Removes the shared `sample`: the root manifest and `a`'s change.
+fn changed() -> (MockHost, Panel) {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    let result = apply(&h, &mut p, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["undo"], "");
+    (h, p)
+}
+fn undo(h: &MockHost, p: &mut Panel) -> Outcome<Value> {
+    call(h, p, json!({"op":"undo"}))
+}
+fn files(h: &MockHost) -> [String; 4] {
+    [ROOT, "a/Cargo.toml", "b/Cargo.toml", LOCK].map(|path| read(h, path))
+}
+fn record_path() -> String {
+    let dir = host::fs::plugin_dir().unwrap();
+    format!("{dir}/{}", store::file_name("/project", ".undo.json"))
+}
+fn record() -> Value {
+    serde_json::from_str(&host::fs::read_file(&record_path()).unwrap()).unwrap()
+}
+fn write_record(text: &str) {
+    host::fs::write_file(&record_path(), text).unwrap();
+}
+/// Asserts that Undo is refused with `expected` and writes nothing.
+fn refused(h: &MockHost, p: &mut Panel, expected: &str) {
+    let before = files(h);
+    let error = undo(h, p).expect_err(expected);
+    assert!(error.contains(expected), "{expected}: {error}");
+    assert_eq!(files(h), before, "{expected}");
+}
+
+#[test]
+fn undo_restores_the_files_once() {
+    let before = files(&fixture());
+    let (h, _) = changed();
+    let after = files(&h);
+    assert_ne!(after, before);
+
+    // The record is on disk, so a new instance can undo.
+    let mut p = Panel::default();
+    let reply = undo(&h, &mut p).unwrap();
+    assert_eq!(reply["undone"], true);
+    assert!(
+        reply["diff"].as_str().unwrap().contains("+sample='1'"),
+        "{reply}"
+    );
+    assert_eq!(files(&h), before);
+    let tasks = h.tasks();
+    let task = tasks.last().unwrap();
+    assert_eq!(task.title, "Undo Cargo changes");
+    assert!(task.ended);
+    let reports: Vec<_> = task.reports.iter().map(|r| r.2.clone()).collect();
+    assert_eq!(
+        reports,
+        [
+            Some("Restoring Cargo.toml".to_owned()),
+            Some("Restoring a/Cargo.toml".to_owned()),
+        ]
+    );
+    refused(&h, &mut p, NOTHING);
+}
+
+#[test]
+fn undo_refuses_when_anything_changed() {
+    let stale = "changed or has unsaved edits, so nothing was undone.";
+    for path in ["a/Cargo.toml", LOCK] {
+        let (h, mut p) = changed();
+        let text = read(&h, path);
+        h.add_file(path, &format!("{text}# by hand\n"));
+        refused(&h, &mut p, &format!("{path} {stale}"));
+        // The record stays, so the user can put the file back and undo.
+        h.add_file(path, &text);
+        assert_eq!(undo(&h, &mut p).unwrap()["undone"], true);
+    }
+
+    let (h, mut p) = changed();
+    h.add_file_bytes(ROOT, b"# not what the editor holds\n");
+    refused(&h, &mut p, &format!("Cargo.toml {stale}"));
+
+    let (h, mut p) = changed();
+    let mut other = record();
+    other["root"] = json!("/other");
+    write_record(&other.to_string());
+    refused(&h, &mut p, NOTHING);
+
+    let (h, mut p) = changed();
+    let mut outside = record();
+    outside["files"]["c/Cargo.toml"] = json!(["", ""]);
+    write_record(&outside.to_string());
+    refused(
+        &h,
+        &mut p,
+        "c/Cargo.toml is not part of this workspace, so nothing was undone.",
+    );
+
+    let (h, mut p) = changed();
+    write_record("{");
+    refused(&h, &mut p, NOTHING);
+
+    let (h, mut p) = changed();
+    let padding = " ".repeat(4 * 1024 * 1024);
+    write_record(&format!("{}{padding}", record()));
+    refused(&h, &mut p, NOTHING);
+
+    let (h, mut p) = changed();
+    let h = h.with_capabilities(&["project.read", "process:cargo"]);
+    refused(&h, &mut p, "project.write");
+}
+
+#[test]
+fn undo_puts_back_what_it_wrote_when_a_write_fails() {
+    let (h, mut p) = changed();
+    // An open editor makes the second file's write fail.
+    let text = read(&h, "a/Cargo.toml");
+    h.open_editor("a/Cargo.toml", "toml", &text, &[]);
+    refused(&h, &mut p, "Could not undo a/Cargo.toml.");
+}
+
+#[test]
+fn undo_is_not_offered_when_nothing_can_be_undone() {
+    // No file changed: the record of the change before goes too.
+    let h = fixture();
+    let mut p = Panel::default();
+    let update = json!({"action":"updateAll","scope":":workspace","specs":["sample@1.0.0-beta.1"]});
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    apply(&h, &mut p, &plan).unwrap();
+    h.add_file(ROOT, ROOT_TEXT);
+    h.add_file("a/Cargo.toml", A);
+    let plan = preview(&h, &mut p, update).unwrap();
+    let reply = apply(&h, &mut p, &plan).unwrap();
+    assert_eq!(reply["undo"], "Undo is not offered: no file changed.");
+    refused(&h, &mut p, NOTHING);
+
+    let h = fixture();
+    let large = format!("{ROOT_TEXT}# {}\r\n", "x".repeat(2 * 1024 * 1024));
+    h.add_file(ROOT, &large);
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    let reply = apply(&h, &mut p, &plan).unwrap();
+    assert_eq!(
+        reply["undo"],
+        "Undo is not offered: the files are larger than 4 MiB."
+    );
+    refused(&h, &mut p, NOTHING);
+
+    let h = fixture();
+    // A folder where the record goes.
+    h.add_external_file(&format!("{}/x", record_path()), "");
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    let reply = apply(&h, &mut p, &plan).unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    let reason = reply["undo"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Undo is not offered: it could not be saved."),
+        "{reason}"
+    );
+}
+
+#[test]
+fn record_names_are_stable() {
+    // FNV-1a 64 of "/project", computed outside the plugin.
+    assert_eq!(
+        store::file_name("/project", ".undo.json"),
+        "4129dca95035745f.undo.json"
+    );
+    assert_eq!(
+        store::file_name("/project/", ".undo.json"),
+        store::file_name("/project", ".undo.json")
+    );
+    assert_eq!(
+        store::file_name(r"\\?\c:\p", ".undo.json"),
+        store::file_name("C:/p", ".undo.json")
+    );
+}

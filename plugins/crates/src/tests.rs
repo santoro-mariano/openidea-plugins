@@ -92,6 +92,7 @@ use workspace::{LOCK, ROOT};
 
 mod quick;
 mod real_cargo;
+mod undo;
 pub use real_cargo::{sync_in, sync_out};
 
 const ROOT_TEXT: &str = "[workspace]\r\nmembers=['a','b']\r\n[workspace.dependencies]\r\nsample='1'\r\nunused={git='https://example.org'}\r\n";

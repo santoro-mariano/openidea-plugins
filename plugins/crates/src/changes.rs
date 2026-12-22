@@ -687,7 +687,13 @@ impl Plan {
                 reason.push_str(&problem);
             }
         }
-        let mut changes = match self.snapshot(project) {
+        let after = self.snapshot(project);
+        // Why Undo is not offered, empty when it is.
+        let undo = match &after {
+            Ok(after) if error.is_none() => self.keep(after),
+            _ => "Undo is not offered: the change failed.".into(),
+        };
+        let mut changes = match after {
             Ok(after) => diff(&self.before, &after),
             Err(e) => {
                 error = Some(error.map_or(e.clone(), |reason| format!("{reason}\n{e}")));
@@ -706,9 +712,34 @@ impl Plan {
         } else {
             ""
         };
-        Ok(
-            json!({"diff":changes.chars().take(60000).collect::<String>(),"error":error,"moves":moves}),
-        )
+        let changes: String = changes.chars().take(60000).collect();
+        Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo}))
+    }
+    /// Keeps what this apply changed, for one Undo.
+    fn keep(&self, after: &Files) -> String {
+        let created = !self.before.contains_key(LOCK) && after.contains_key(LOCK);
+        let saved = if created {
+            Err("this change created Cargo.lock.".into())
+        } else {
+            let files = after
+                .iter()
+                .filter_map(|(path, after)| {
+                    let before = self.before.get(path)?;
+                    // The lockfile is kept even when unchanged: Undo refuses once it moves.
+                    (before != after || path == LOCK)
+                        .then(|| (path.clone(), (before.clone(), after.clone())))
+                })
+                .collect();
+            store::save(&self.root, files)
+        };
+        match saved {
+            Ok(()) => String::new(),
+            Err(reason) => {
+                // The change before this one is no longer the last.
+                store::clear(&self.root);
+                format!("Undo is not offered: {reason}")
+            }
+        }
     }
     /// Puts back what a failed apply changed, file by file, and returns what the
     /// user has to know: each file it could not restore, and a new lockfile.
@@ -817,6 +848,46 @@ fn precise(spec: &str, version: &str) -> Vec<String> {
 fn run(project: &host::Project, cmd: &[String], task: &host::Task) -> Outcome<String> {
     task.report(0, None, Some(&format!("cargo {}", cmd.join(" "))));
     Ok(cargo(project, cmd)?.stderr)
+}
+
+/// Puts back the files of the last applied change: all of them or none.
+pub fn undo(project: &host::Project, task: &host::Task) -> Outcome<Value> {
+    let root = project.root().map_err(explain)?;
+    let record = store::load(&root).ok_or("There is nothing to undo.")?;
+    let info = Workspace::load(project)?;
+    for (path, (_, after)) in &record.files {
+        let Some(text) = info.files.get(path) else {
+            return Err(format!(
+                "{path} is not part of this workspace, so nothing was undone."
+            ));
+        };
+        if text != after || check_saved(project, path, after).is_err() {
+            return Err(format!(
+                "{path} changed or has unsaved edits, so nothing was undone."
+            ));
+        }
+    }
+    let mut written = vec![];
+    for (path, (before, after)) in record.files.iter().filter(|(_, (b, a))| b != a) {
+        task.report(0, None, Some(&format!("Restoring {path}")));
+        if let Err(e) = replace(project, path, after, before) {
+            let mut reason = format!("Could not undo {path}. {e}");
+            for (path, before, after) in written {
+                if let Err(e) = replace(project, path, before, after) {
+                    reason.push_str(&format!("\n{path} stays undone. {e}"));
+                }
+            }
+            return Err(reason);
+        }
+        written.push((path, before, after));
+    }
+    store::clear(&root);
+    let (before, after): (Files, Files) = record
+        .files
+        .into_iter()
+        .map(|(path, (before, after))| ((path.clone(), before), (path, after)))
+        .unzip();
+    Ok(json!({"diff":diff(&after, &before),"undone":true}))
 }
 
 fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {

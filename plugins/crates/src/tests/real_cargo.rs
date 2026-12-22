@@ -431,3 +431,26 @@ fn real_cargo_failure_restores_every_file() {
         }
     }
 }
+
+#[test]
+fn undo_is_not_offered_for_a_new_lockfile() {
+    let mut f = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        mock_lock: false,
+        ..Setup::default()
+    }
+    .build();
+    f.after(|host, args| {
+        if args[0] == "tree" {
+            host.add_file(LOCK, "version = 4\n");
+        }
+    });
+    let msg = json!({"action":"remove","destination":"root","name":"sample","members":[],"kind":"normal"});
+    let result = f.change(msg);
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(
+        result["undo"],
+        "Undo is not offered: this change created Cargo.lock."
+    );
+}
