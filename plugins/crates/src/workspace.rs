@@ -254,6 +254,37 @@ pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
     a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
 }
 
+/// Whether every version the requirement admits is on one compatibility line
+/// with this one, which it admits. A requirement is one interval, so it is
+/// enough that it excludes the first version of the next line and the last of
+/// the line before. An unreadable requirement is not on one line, nor is a list
+/// that names a pre-release: it admits only some of those.
+pub fn on_one_line(requirement: &str, v: &semver::Version) -> bool {
+    let Ok(requirement) = semver::VersionReq::parse(requirement) else {
+        return false;
+    };
+    let parts = &requirement.comparators;
+    if parts.len() > 1 && parts.iter().any(|c| !c.pre.is_empty()) {
+        return false;
+    }
+    let at = semver::Version::new;
+    // The parts come from a file, so the next one may not exist.
+    let next = match (v.major, v.minor) {
+        (0, 0) => v.patch.checked_add(1).map(|patch| at(0, 0, patch)),
+        (0, minor) => minor.checked_add(1).map(|minor| at(0, minor, 0)),
+        (major, _) => major.checked_add(1).map(|major| at(major, 0, 0)),
+    };
+    let before = match (v.major, v.minor, v.patch) {
+        (0, 0, 0) => None,
+        (0, 0, patch) => Some(at(0, 0, patch - 1)),
+        (0, minor, _) => Some(at(0, minor - 1, u64::MAX)),
+        (major, ..) => Some(at(major - 1, u64::MAX, u64::MAX)),
+    };
+    requirement.matches(v)
+        && next.is_some_and(|next| !requirement.matches(&next))
+        && before.is_none_or(|before| !requirement.matches(&before))
+}
+
 /// The crates.io versions of `name` in the lockfile.
 pub fn locked(lock: &DocumentMut, name: &str) -> Vec<semver::Version> {
     packages_named(lock, name, |source| source == Some(REGISTRY))

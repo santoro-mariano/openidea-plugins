@@ -4,7 +4,8 @@ use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
     Declaration, Dependency, LOCK, Locked, LockedVersions, REGISTRY, ROOT, admits, admitted,
-    disk_text, inherits, locked, locked_anywhere, locked_versions, parse, same_line, section,
+    disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, parse, same_line,
+    section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -295,7 +296,8 @@ impl Entry {
 #[derive(Debug, PartialEq)]
 enum Fate {
     Moves,
-    /// Cargo can also give it another version that its requirement admits.
+    /// Nothing makes sure that it moves with the change: Cargo can give it another
+    /// version, or it does not use a crates.io package.
     MayMove,
     /// Its requirement excludes the new version. `on_line`: it uses a version on
     /// the new one's compatibility line, where Cargo keeps only one.
@@ -310,8 +312,8 @@ enum Fate {
 impl Fate {
     fn needs_review(&self) -> bool {
         match self {
-            Self::Moves | Self::MayMove => false,
-            Self::Blocks { .. } | Self::Updates(_) | Self::Unclear => true,
+            Self::Moves => false,
+            Self::MayMove | Self::Blocks { .. } | Self::Updates(_) | Self::Unclear => true,
         }
     }
 }
@@ -347,12 +349,14 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
             Fate::Blocks {
                 on_line: old.any(|v| same_line(v, &new)),
             }
-        } else if matches!(change, Change::Expects { .. })
-            || locked.iter().any(|v| !reached(v) && admits(&d.req, v))
+        } else if !matches!(change, Change::Expects { .. })
+            && versions
+                .iter()
+                .all(|v| locked.contains(v) && on_one_line(&d.req, v))
         {
-            Fate::MayMove
-        } else {
             Fate::Moves
+        } else {
+            Fate::MayMove
         };
         others.push((d, fate));
     }
@@ -922,10 +926,10 @@ impl Plan {
     }
     /// Judges a change by what its builder recorded, what that means for the
     /// entries nobody selected and the lockfile, never by the request. It is
-    /// quick only when nothing goes back or leaves its compatibility line, no
-    /// entry nobody selected has to change, blocks or has an unknown version, a
-    /// new install moves no other member, and no pin that several members share
-    /// is replaced. A compatible update may move entries nobody selected.
+    /// quick only when every other entry is sure to move with it or is not
+    /// touched, and every selected entry uses a crates.io version that the new
+    /// one can replace on its compatibility line. A new install also moves no
+    /// other member, and a pin that several members share is not replaced.
     fn judge(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
         let Some(change) = &self.change else {
             return Ok(());
@@ -949,7 +953,7 @@ impl Plan {
                 !e.shared_pin()
                     && plain(&e.requirement)
                     && semver::Version::parse(&e.installed)
-                        .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
+                        .is_ok_and(|v| held.contains(&v) && not_newer(&v))
             })
             && held.iter().all(not_newer)
             && (gains.is_empty()
@@ -2163,7 +2167,7 @@ mod tests {
         let info = workspace(&[("a", "^1", "1.0.0"), ("b", "^1", "1.0.0")]);
         for (fate, expected) in [
             (Fate::Moves, true),
-            (Fate::MayMove, true),
+            (Fate::MayMove, false),
             (Fate::Blocks { on_line: true }, false),
             (Fate::Blocks { on_line: false }, false),
             (Fate::Updates("=1.1.0".into()), false),

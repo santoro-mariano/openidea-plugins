@@ -335,6 +335,47 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
     ]
 }
 
+#[test]
+fn a_requirement_admits_one_line_or_more() {
+    let max = format!("={}.0.0", u64::MAX);
+    for (requirement, version, expected) in [
+        ("1.0", "1.0.0", true),
+        ("^1", "1.0.0", true),
+        ("=1.0.0", "1.0.0", true),
+        ("~1.2", "1.2.0", true),
+        ("1.*", "1.0.0", true),
+        (">=1.0, <2", "1.0.0", true),
+        (">=1, <1.3", "1.0.0", true),
+        ("0.3", "0.3.0", true),
+        (">=0.3, <0.4", "0.3.0", true),
+        ("^0.0.3", "0.0.3", true),
+        ("=0.0.0", "0.0.0", true),
+        ("0", "0.3.0", false),
+        ("0.0", "0.0.3", false),
+        ("0.*", "0.3.0", false),
+        ("~0", "0.3.0", false),
+        // It admits 0.0.4, which is another line.
+        ("~0.0.3", "0.0.3", false),
+        ("*", "1.0.0", false),
+        ("<2", "1.0.0", false),
+        (">1.0", "1.1.0", false),
+        (">=1", "1.0.0", false),
+        (">=1, <=2", "1.0.0", false),
+        (">=1, <3", "1.0.0", false),
+        (">=1, <3", "2.0.0", false),
+        ("<=0.0.3", "0.0.3", false),
+        ("<=0.3", "0.3.0", false),
+        (">=1.0.0-rc.1, <2", "1.0.0", false),
+        ("one", "1.0.0", false),
+        ("^1", "2.0.0", false),
+        (max.as_str(), &max[1..], false),
+    ] {
+        let version = version.parse().unwrap();
+        let found = workspace::on_one_line(requirement, &version);
+        assert_eq!(found, expected, "{requirement} at {version}");
+    }
+}
+
 fn quick(h: &MockHost, msg: Value) -> Value {
     preview(h, &mut Panel::default(), msg).unwrap()["quick"].clone()
 }

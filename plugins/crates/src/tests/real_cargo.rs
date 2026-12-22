@@ -338,6 +338,15 @@ impl Fixture {
         self.append(ROOT, "[patch.crates-io]\nsample = { path = 'patched' }\n");
         self.cargo(&["generate-lockfile"]);
     }
+    /// Does the same in Cargo's configuration file, which the panel does not read.
+    fn patch_in_config(&self, version: &str) {
+        write_sample(&self.disk.dir.join("patched"), version);
+        let path = self.disk.dir.join(".cargo/config.toml");
+        let config = fs::read_to_string(&path).unwrap();
+        let patch = "[patch.crates-io]\nsample = { path = 'patched' }\n";
+        fs::write(path, config + patch).unwrap();
+        self.cargo(&["generate-lockfile"]);
+    }
     /// Adds text to a file by hand.
     fn append(&self, path: &str, text: &str) {
         let old = disk(&self.host, path);
@@ -1790,16 +1799,16 @@ fn real_cargo_names_every_member_that_changes_line() {
             INHERIT,
             "",
             member("upgrade", &["a"], "2.0.0"),
-            "Also moves sample to 2.0.0 in b.",
-            "Also moves sample to 2.0.0 in b.",
+            "Cargo may also move sample in b.",
+            "Cargo may also move sample in b.",
         ),
         (
             "own and inherited",
             own,
             any,
             member("upgrade", &["a", "b"], "2.0.0"),
-            "Also moves sample to 2.0.0 in c.",
-            "Also moves sample to 2.0.0 in c.",
+            "Cargo may also move sample in c.",
+            "Cargo may also move sample in c.",
         ),
     ] {
         let mut f = Setup {
@@ -2514,4 +2523,130 @@ fn real_cargo_fails_when_a_patch_and_an_own_source_look_the_same() {
         );
         assert_eq!(f.files(), before, "{case}");
     }
+}
+
+/// `a` gets 1.1.0, and Cargo takes the entry of `b` to the newest version.
+#[test]
+fn real_cargo_reviews_a_change_beside_an_open_range() {
+    let own = "sample = '1.0'\n";
+    for b in [
+        "sample = '>=1'\n",
+        "sample = '*'\n",
+        "sample = '>=1.0, <3'\n",
+    ] {
+        for (shared_req, a, msg) in [
+            ("", own, member("upgrade", &["a"], "1.1.0")),
+            ("", PIN, member("upgrade", &["a"], "1.1.0")),
+            (PIN, INHERIT, shared("1.1.0")),
+        ] {
+            let mut f = Setup {
+                shared: shared_req,
+                a,
+                b,
+                ..Setup::default()
+            }
+            .build();
+            f.cargo(&["update", "-p", "sample@2.1.0", "--precise", "1.0.0"]);
+            assert_eq!(f.locked(), ["1.0.0"], "{a}{b}");
+            let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+            assert_eq!(plan["quick"], false, "{a}{b}: {plan}");
+            let moves = "Cargo may also move sample in b.";
+            // The footer of a workspace update names the inheriting members first.
+            for text in ["moves", "summary"] {
+                assert!(plan[text].as_str().unwrap().ends_with(moves), "{plan}");
+            }
+            let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+            assert!(result["error"].is_null(), "{a}{b}: {result}");
+            assert_eq!(f.locked(), ["1.1.0", "2.1.0"], "{a}{b}");
+        }
+    }
+}
+
+#[test]
+fn real_cargo_moves_entries_on_one_line_at_once() {
+    for (b, c, fork) in [
+        ("sample = '1.*'\n", "", ""),
+        ("sample = '>=1.0, <2'\n", "", ""),
+        ("sample = '>=1, <1.3'\n", "", ""),
+        ("sample = '1.0'\n", "", ""),
+        ("sample = '1.0'\n", FORK, "2.0.0"),
+    ] {
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            b,
+            c,
+            fork,
+            ..Setup::default()
+        }
+        .build();
+        let msg = member("upgrade", &["a"], "1.1.0");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], true, "{b}{c}: {plan}");
+        assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in b.");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{b}{c}: {result}");
+        let mut locked = vec!["1.1.0"];
+        locked.extend((!fork.is_empty()).then_some(fork));
+        assert_eq!(f.locked(), locked, "{b}{c}");
+    }
+}
+
+/// Only Cargo.lock shows this patch: it names no source for the package.
+#[test]
+fn real_cargo_reviews_an_update_of_a_package_that_is_not_from_crates_io() {
+    let own = "sample = '1.0'\n";
+    let one = || member("upgrade", &["a"], "1.2.0");
+    for (case, shared_req, a, b, msg, may_move, works) in [
+        ("beside another entry", "", own, own, one(), true, false),
+        (
+            "the workspace",
+            own,
+            INHERIT,
+            "",
+            shared("1.2.0"),
+            false,
+            false,
+        ),
+        // The new requirement excludes the patch, so Cargo leaves it.
+        ("one entry", "", own, "", one(), false, true),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        f.patch_in_config("1.1.0");
+        let before = f.files();
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], false, "{case}: {plan}");
+        let summary = plan["summary"].as_str().unwrap();
+        let named = summary.ends_with("Cargo may also move sample in b.");
+        assert_eq!(named, may_move, "{case}: {plan}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        if works {
+            assert!(result["error"].is_null(), "{case}: {result}");
+            assert_eq!(f.locked(), ["1.2.0"], "{case}");
+        } else {
+            error(&result);
+            assert_eq!(f.files(), before, "{case}");
+        }
+    }
+}
+
+/// Cargo cannot give a patched package another version, so it is not asked to.
+#[test]
+fn real_cargo_is_not_asked_to_move_a_patched_package() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    f.patch("1.1.0");
+    let result = f.change(member("upgrade", &["a"], "1.0.0"));
+    assert_eq!(error(&result), "Cargo kept sample 1.1.0 for a, not 1.0.0.");
+    let runs = f.host.process_runs();
+    let updates: Vec<_> = runs.iter().filter(|run| run.args[0] == "update").collect();
+    assert!(updates.is_empty(), "{updates:?}");
 }
