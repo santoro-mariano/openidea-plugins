@@ -1,0 +1,406 @@
+//! Which changes may skip the review dialog, and who else a change moves.
+use super::*;
+
+/// What a member says about `sample`, and the versions it has installed.
+type Entry = Option<(&'static str, &'static [&'static str])>;
+const SHARED: &str = "shared";
+
+#[derive(Default, Clone, Copy)]
+struct World {
+    /// The requirement in `[workspace.dependencies]`, empty when there is none.
+    root: &'static str,
+    a: Entry,
+    b: Entry,
+    /// Versions of `sample` that only a dependency of `a` uses.
+    deeper: &'static [&'static str],
+    no_lock: bool,
+}
+
+impl World {
+    fn build(self) -> MockHost {
+        let h = MockHost::install().with_capabilities(&[
+            "project.read",
+            "process:cargo",
+            "project.write",
+        ]);
+        h.set_project_root(Some("/project"));
+        let mut root = "[workspace]\nmembers = ['a', 'b']\n[workspace.dependencies]\n".to_owned();
+        if !self.root.is_empty() {
+            root.push_str(&format!("sample = '{}'\n", self.root));
+        }
+        h.add_file(ROOT, &root);
+        let id = |v: &str| format!("sample@{v}");
+        let edges = |versions: &[&str]| -> Vec<Value> {
+            versions
+                .iter()
+                .map(|v| json!({"pkg":id(v),"dep_kinds":[{"kind":null,"target":null}]}))
+                .collect()
+        };
+        let mut versions = BTreeSet::from_iter(self.deeper.iter().copied());
+        let mut packages = vec![];
+        let mut nodes = vec![];
+        for (name, entry) in [("a", self.a), ("b", self.b)] {
+            let mut dependencies = vec![];
+            let mut manifest = "[dependencies]\n".to_owned();
+            let mut deps = vec![];
+            if let Some((req, installed)) = entry {
+                if req == SHARED {
+                    manifest.push_str("sample.workspace = true\n");
+                } else {
+                    manifest.push_str(&format!("sample = '{req}'\n"));
+                }
+                let req = if req == SHARED { self.root } else { req };
+                dependencies.push(json!({"name":"sample","source":REG,"req":req,"features":[],"optional":false,"uses_default_features":true}));
+                deps = edges(installed);
+                versions.extend(installed.iter().copied());
+            }
+            if name == "a" && !self.deeper.is_empty() {
+                deps.push(json!({"pkg":"util","dep_kinds":[{"kind":null,"target":null}]}));
+            }
+            h.add_file(&format!("{name}/Cargo.toml"), &manifest);
+            packages.push(json!({"id":name,"name":name,"version":"0.1.0","manifest_path":format!("/project/{name}/Cargo.toml"),"dependencies":dependencies}));
+            nodes.push(json!({"id":name,"deps":deps}));
+        }
+        let mut lock = String::new();
+        for v in &versions {
+            lock.push_str(&format!(
+                "[[package]]\nname='sample'\nversion='{v}'\nsource='{REG}'\n"
+            ));
+            packages.push(json!({"id":id(v),"name":"sample","version":v,"manifest_path":"/registry/Cargo.toml","source":REG,"dependencies":[]}));
+            nodes.push(json!({"id":id(v),"deps":[]}));
+        }
+        if !self.deeper.is_empty() {
+            packages.push(json!({"id":"util","name":"util","version":"1.0.0","manifest_path":"/registry/util/Cargo.toml","source":REG,"dependencies":[]}));
+            nodes.push(json!({"id":"util","deps":edges(self.deeper)}));
+        }
+        if !self.no_lock {
+            h.add_file(LOCK, &lock);
+        }
+        process(
+            &h,
+            json!({"workspace_root":"/project","workspace_members":["a","b"],"packages":packages,"resolve":{"nodes":nodes}}),
+            false,
+        );
+        h
+    }
+}
+
+fn change(action: &str, members: &[&str], version: &str) -> Value {
+    json!({"action":action,"name":"sample","kind":"normal","members":members,"version":version})
+}
+fn shared(version: &str) -> Value {
+    json!({"action":"update","destination":"root","name":"sample","kind":"normal","members":[],"version":version})
+}
+fn inherit(version: &str) -> Value {
+    json!({"action":"add","destination":"workspace","name":"sample","kind":"normal","members":["b"],"version":version})
+}
+
+/// Every action, on a workspace where it may skip the review and where not.
+fn cases() -> Vec<(&'static str, World, Value, bool)> {
+    let shared_one = World {
+        root: "1",
+        a: Some((SHARED, &["1.1.0"])),
+        ..World::default()
+    };
+    let direct = World {
+        a: Some(("^1", &["1.1.0"])),
+        ..World::default()
+    };
+    let two = World {
+        a: Some(("^1", &["1.0.0", "1.1.0"])),
+        ..World::default()
+    };
+    let locked_newer = World {
+        a: Some(("^1", &["1.2.0"])),
+        ..World::default()
+    };
+    let with = |req: &'static str| World {
+        a: Some((req, &["1.1.0"])),
+        ..World::default()
+    };
+    let no_lock = World {
+        no_lock: true,
+        ..direct
+    };
+    let unused = World {
+        root: "1",
+        ..World::default()
+    };
+    vec![
+        ("shared compatible", shared_one, shared("1.2.0"), true),
+        ("shared breaking", shared_one, shared("2.0.0"), false),
+        ("shared older", shared_one, shared("1.0.0"), false),
+        ("update", direct, change("update", &["a"], "1.2.0"), true),
+        ("upgrade", direct, change("upgrade", &["a"], "1.2.0"), true),
+        (
+            "breaking",
+            direct,
+            change("upgrade", &["a"], "2.0.0"),
+            false,
+        ),
+        ("older", direct, change("update", &["a"], "1.0.0"), false),
+        (
+            "two installed",
+            two,
+            change("update", &["a"], "1.2.0"),
+            false,
+        ),
+        (
+            "pre-release",
+            direct,
+            change("upgrade", &["a"], "1.2.0-beta.1"),
+            false,
+        ),
+        (
+            "no lockfile",
+            no_lock,
+            change("upgrade", &["a"], "1.2.0"),
+            false,
+        ),
+        (
+            "comma",
+            with(">=1, <2"),
+            change("upgrade", &["a"], "1.2.0"),
+            false,
+        ),
+        (
+            "wildcard",
+            with("1.*"),
+            change("upgrade", &["a"], "1.2.0"),
+            false,
+        ),
+        (
+            "add onto, compatible",
+            direct,
+            change("add", &["a"], "1.2.0"),
+            true,
+        ),
+        (
+            "add onto, breaking",
+            direct,
+            change("add", &["a"], "2.0.0"),
+            false,
+        ),
+        (
+            "add onto, older",
+            direct,
+            change("add", &["a"], "1.0.0"),
+            false,
+        ),
+        (
+            "add below the lock",
+            locked_newer,
+            change("add", &["b"], "1.1.0"),
+            false,
+        ),
+        (
+            "add the locked one",
+            locked_newer,
+            change("add", &["b"], "1.2.0"),
+            true,
+        ),
+        (
+            "add another line",
+            locked_newer,
+            change("add", &["b"], "2.0.0"),
+            true,
+        ),
+        ("inherit", shared_one, inherit("1.2.0"), true),
+        (
+            "inherit, nothing installed",
+            unused,
+            inherit("1.2.0"),
+            false,
+        ),
+        ("features", direct, change("add", &["a"], ""), true),
+        (
+            "features, comma",
+            with(">=1, <2"),
+            change("add", &["a"], ""),
+            false,
+        ),
+        (
+            "add without version",
+            direct,
+            change("add", &["b"], ""),
+            false,
+        ),
+        ("removal", direct, change("remove", &["a"], ""), false),
+        (
+            "membership",
+            shared_one,
+            json!({"action":"membership","key":"sample","name":"sample","changes":{"b":true}}),
+            false,
+        ),
+        (
+            "update all",
+            direct,
+            json!({"action":"updateAll","scope":"a","specs":["sample@1.1.0"]}),
+            false,
+        ),
+    ]
+}
+
+fn quick(h: &MockHost, msg: Value) -> Value {
+    preview(h, &mut Panel::default(), msg).unwrap()["quick"].clone()
+}
+
+#[test]
+fn only_safe_changes_skip_the_review() {
+    for (case, world, msg, expected) in cases() {
+        let h = world.build();
+        assert_eq!(quick(&h, msg), expected, "{case}");
+    }
+}
+
+#[test]
+fn a_change_names_the_members_it_moves() {
+    let older = World {
+        a: Some(("^1", &["1.0.0"])),
+        ..World::default()
+    };
+    let level = World {
+        a: Some(("^1", &["1.1.0"])),
+        ..World::default()
+    };
+    let both_shared = World {
+        root: "1",
+        a: Some((SHARED, &["1.0.0"])),
+        b: Some((SHARED, &["1.0.0"])),
+        ..World::default()
+    };
+    let both = World {
+        a: Some(("^1", &["1.0.0"])),
+        b: Some(("^1", &["1.0.0"])),
+        ..World::default()
+    };
+    let deeper = World {
+        deeper: &["1.0.0"],
+        ..older
+    };
+    for (world, msg, expected_quick, moves) in [
+        (
+            older,
+            change("add", &["b"], "1.1.0"),
+            false,
+            "Also moves sample to 1.1.0 in a.",
+        ),
+        (level, change("add", &["b"], "1.1.0"), true, ""),
+        (
+            both_shared,
+            shared("1.1.0"),
+            true,
+            "Also moves sample to 1.1.0 in a, b.",
+        ),
+        (
+            both,
+            change("upgrade", &["a"], "1.1.0"),
+            true,
+            "Also moves sample to 1.1.0 in b.",
+        ),
+        (
+            deeper,
+            change("upgrade", &["a"], "1.1.0"),
+            true,
+            "Dependencies of dependencies move to sample 1.1.0 too.",
+        ),
+        (older, change("upgrade", &["a"], "1.1.0"), true, ""),
+    ] {
+        let h = world.build();
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, msg).unwrap();
+        assert_eq!(plan["quick"], expected_quick, "{plan}");
+        assert_eq!(plan["moves"], moves);
+        assert!(plan["summary"].as_str().unwrap().ends_with(moves), "{plan}");
+        // The fake Cargo resolves nothing, so only a change that needs no lock step ends well.
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        if reply["error"].is_null() {
+            assert_eq!(reply["moves"], moves);
+        } else {
+            assert_eq!(reply["moves"], "");
+        }
+    }
+}
+
+#[test]
+fn nothing_is_quick_during_a_cooldown() {
+    let policies: [&[(&str, &str)]; 3] = [
+        &[("releasePolicy", r#""days""#)],
+        &[
+            ("releasePolicy", r#""date""#),
+            ("releaseDate", r#""2026-01-01""#),
+        ],
+        &[("releasePolicy", r#""sometimes""#)],
+    ];
+    for policy in policies {
+        for (case, world, msg, safe) in cases() {
+            if !safe {
+                continue;
+            }
+            let h = world.build();
+            for (key, value) in policy {
+                h.set_setting(key, value);
+            }
+            assert_eq!(quick(&h, msg), false, "{case} {policy:?}");
+        }
+    }
+
+    // Switched on between the preview and the apply.
+    let h = World {
+        root: "1",
+        a: Some((SHARED, &["1.1.0"])),
+        ..World::default()
+    }
+    .build();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, inherit("1.2.0")).unwrap();
+    assert_eq!(plan["quick"], true);
+    h.set_setting("releasePolicy", r#""days""#);
+    let manifest = read(&h, "b/Cargo.toml");
+    assert_eq!(
+        call(&h, &mut p, json!({"op":"apply","token":plan["token"]})).unwrap_err(),
+        "Confirm this change in the review first."
+    );
+    assert_eq!(read(&h, "b/Cargo.toml"), manifest);
+}
+
+#[test]
+fn an_unconfirmed_change_is_refused() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let unconfirmed = "Confirm this change in the review first.";
+    let send = |p: &mut Panel, plan: &Value| {
+        call(&h, p, json!({"op":"apply","token":plan["token"]})).unwrap_err()
+    };
+
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    assert_eq!(send(&mut p, &plan), unconfirmed);
+
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    confirm(&h, &mut p, &json!("0".repeat(32)));
+    assert_eq!(send(&mut p, &plan), unconfirmed);
+
+    // A confirmation does not outlive its preview.
+    let first = preview(&h, &mut p, remove()).unwrap();
+    confirm(&h, &mut p, &first["token"]);
+    let second = preview(&h, &mut p, remove()).unwrap();
+    assert_eq!(send(&mut p, &second), unconfirmed);
+
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+    assert_eq!(read(&h, "a/Cargo.toml"), A);
+}
+
+#[test]
+fn an_expired_preview_says_so() {
+    let h = fixture();
+    let mut old = Panel::default();
+    let plan = preview(&h, &mut old, remove()).unwrap();
+    let expired = "This preview expired. Preview the changes again.";
+
+    let mut new = Panel::default();
+    assert_eq!(apply(&h, &mut new, &plan).unwrap_err(), expired);
+    let first = preview(&h, &mut new, remove()).unwrap();
+    assert_ne!(first["token"], plan["token"]);
+    assert_eq!(apply(&h, &mut new, &plan).unwrap_err(), expired);
+    assert_eq!(read(&h, ROOT), ROOT_TEXT);
+}

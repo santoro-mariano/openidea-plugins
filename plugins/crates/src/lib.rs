@@ -3,10 +3,26 @@ use openidea_plugin::{
     views::{View, ViewEvent, Viewport, Views},
 };
 
-#[derive(Default)]
 pub struct Panel {
     pending: Option<changes::Plan>,
     sequence: u64,
+    /// The token the review dialog confirmed.
+    confirmed: Option<String>,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        // Tokens start from the clock, so a dialog that outlived an instance
+        // cannot confirm a plan of the next one.
+        let sequence = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        Self {
+            pending: None,
+            sequence,
+            confirmed: None,
+        }
+    }
 }
 
 impl Plugin for Panel {
@@ -34,7 +50,10 @@ impl Views for Panel {
                 if message == "review:ready" {
                     return host::post_view_message("crates", &message);
                 }
-                if message.starts_with("review:apply:") && message.len() <= 64 {
+                if let Some(token) = message.strip_prefix("review:apply:")
+                    && message.len() <= 64
+                {
+                    self.confirmed = Some(token.into());
                     host::post_view_message("crates", &message)?;
                     return host::post_view_message(view, "review:close");
                 }
@@ -91,6 +110,7 @@ mod workspace;
 
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use workspace::Workspace;
 
 fn display_name(value: &str) -> Option<&str> {
@@ -174,18 +194,21 @@ impl Panel {
             }
             "preview" => {
                 self.pending = None;
-                self.sequence += 1;
+                self.confirmed = None;
+                self.sequence = self.sequence.wrapping_add(1);
                 let (plan, review) = changes::preview(&project, msg, self.sequence)?;
                 self.pending = Some(plan);
                 review
             }
             "apply" => {
-                let plan = self.pending.take().ok_or("Preview the changes again.")?;
+                let confirmed = self.confirmed.take();
+                let plan = self.pending.take().ok_or(changes::EXPIRED)?;
                 let task = host::begin_task("Apply Cargo changes", false);
-                plan.apply(&project, &msg["token"], &task)?
+                plan.apply(&project, &msg["token"], confirmed.as_deref(), &task)?
             }
             "cancel" => {
                 self.pending = None;
+                self.confirmed = None;
                 json!({})
             }
             "search" => registry::search(serde_json::from_value(msg).map_err(|e| e.to_string())?)?,

@@ -90,6 +90,7 @@ fn search_uses_host_http_without_a_process() {
 use openidea_plugin::{HttpResponse, ProcessOutput, mock::MockHost};
 use workspace::{LOCK, ROOT};
 
+mod quick;
 mod real_cargo;
 pub use real_cargo::{sync_in, sync_out};
 
@@ -146,7 +147,14 @@ fn preview(h: &MockHost, p: &mut Panel, mut msg: Value) -> Outcome<Value> {
     msg["op"] = json!("preview");
     call(h, p, msg)
 }
+/// What the review dialog sends when the user confirms.
+fn confirm(h: &MockHost, p: &mut Panel, token: &Value) {
+    let message = format!("review:apply:{}", token.as_str().unwrap());
+    p.handle("cargo-review", ViewEvent::Message(message), &h.invocation())
+        .unwrap();
+}
 fn apply(h: &MockHost, p: &mut Panel, plan: &Value) -> Outcome<Value> {
+    confirm(h, p, &plan["token"]);
     call(h, p, json!({"op":"apply","token":plan["token"]}))
 }
 fn read(h: &MockHost, path: &str) -> String {

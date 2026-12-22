@@ -1,5 +1,6 @@
 use super::*;
 use serde::Deserialize;
+use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{Declaration, Dependency, LOCK, ROOT, inherits, locked, parse, section};
 
@@ -16,7 +17,13 @@ pub struct Plan {
     writes: BTreeSet<String>,
     /// Crate and version to lock once the commands have resolved a new requirement.
     precise: Option<(String, semver::Version)>,
+    /// The change may apply without the review dialog, unless a cooldown is set.
+    quick: bool,
+    /// The sentence that names who else the change moves.
+    moves: String,
 }
+
+pub const EXPIRED: &str = "This preview expired. Preview the changes again.";
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -86,6 +93,13 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         "membership" => plan.membership(&info, &req, &mut review)?,
         _ => plan.dependency(&info, &req, &mut review)?,
     }
+    if matches!(req.action.as_str(), "add" | "update" | "upgrade") {
+        plan.judge(&info, &req)?;
+    }
+    if !plan.moves.is_empty() {
+        let space = if review.summary.is_empty() { "" } else { ". " };
+        review.summary = review.summary.trim_end_matches('.').to_owned() + space + &plan.moves;
+    }
     let mut output = vec![];
     if !plan.edits.is_empty() {
         output.push(diff(&info.files, &plan.edits));
@@ -115,7 +129,8 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         .map(|p| (p, names.get(p).copied().unwrap_or("")))
         .collect();
     let reply = json!({"token":plan.token,"summary":review.summary,"title":review.title,"inheritors":review.inheritors,
-        "confirmation":review.confirmation,"files":files,"preview":output.join("\n")});
+        "confirmation":review.confirmation,"files":files,"preview":output.join("\n"),
+        "quick":plan.skips_review(),"moves":plan.moves});
     plan.before = info.files;
     plan.root = info.root;
     Ok((plan, reply))
@@ -447,6 +462,90 @@ impl Plan {
         }
         Ok(())
     }
+    fn skips_review(&self) -> bool {
+        self.quick && matches!(Cooldown::read(), Ok(None))
+    }
+    /// Judges a change by what it moves in the workspace, never by its action's
+    /// name alone: it is quick only when nothing goes back, leaves its
+    /// compatibility line or reaches a member that was not asked for.
+    fn judge(&mut self, info: &Workspace, r: &Request) -> Outcome<()> {
+        let name = r.name.as_str();
+        let root = r.destination.as_deref() == Some("root");
+        let mine: Vec<_> = info
+            .deps
+            .iter()
+            .filter(|d| d.name == name && d.kind == r.kind && r.members.contains(&d.member))
+            .collect();
+        let has_it = |member: &String| mine.iter().any(|d| d.member == *member);
+        let lacking = r.action == "add" && !r.members.iter().all(has_it);
+        let key = r.key.as_deref().unwrap_or(name);
+        let declaration = info
+            .workspace_deps
+            .iter()
+            .find(|d| d.key == key && d.name == name);
+        let inherited = declaration.filter(|_| {
+            r.action == "add"
+                && !root
+                && (r.destination.as_deref() == Some("workspace") || !r.version.is_empty())
+        });
+        // The requirement and the installed version of each entry that changes.
+        let entries: Vec<_> = match declaration {
+            Some(d) if root => vec![(d.req.as_str(), d.version.as_str())],
+            _ => mine
+                .iter()
+                .map(|d| (d.req.as_str(), d.version.as_str()))
+                .collect(),
+        };
+        let chosen = inherited.map_or(r.version.as_str(), |d| d.version.as_str());
+        if chosen.is_empty() && inherited.is_none() {
+            // Features alone: the version stays.
+            self.quick = !lacking && entries.iter().all(|(req, _)| plain(req));
+            return Ok(());
+        }
+        let (Ok(new), Some(lock)) = (semver::Version::parse(chosen), info.files.get(LOCK)) else {
+            return Ok(());
+        };
+        let held: Vec<_> = locked(lock, name, &new)?
+            .into_iter()
+            .filter_map(|v| Some((semver::Version::parse(&v).ok()?, v)))
+            .collect();
+        let not_newer = |v: &semver::Version| v.cmp_precedence(&new) != Ordering::Greater;
+        let old: Vec<_> = held
+            .iter()
+            .filter(|(v, _)| v.cmp_precedence(&new) != Ordering::Equal)
+            .map(|(_, text)| text.as_str())
+            .collect();
+        self.quick = new.pre.is_empty()
+            && inherited.is_none_or(|d| plain(&d.req))
+            && entries.iter().all(|(req, installed)| {
+                plain(req)
+                    && semver::Version::parse(installed)
+                        .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
+            })
+            && held.iter().all(|(v, _)| not_newer(v))
+            && !(lacking && !old.is_empty());
+        // Declaring at the root alone resolves nothing, so it moves nobody.
+        if old.is_empty() || (root && r.action == "add") {
+            return Ok(());
+        }
+        let others: BTreeSet<_> = info
+            .deps
+            .iter()
+            .filter(|d| {
+                d.name == name
+                    && !r.members.contains(&d.member)
+                    && d.version.split(", ").any(|v| old.contains(&v))
+            })
+            .map(|d| d.member.as_str())
+            .collect();
+        if !others.is_empty() {
+            let others = others.into_iter().collect::<Vec<_>>().join(", ");
+            self.moves = format!("Also moves {name} to {new} in {others}.");
+        } else if info.used_by_dependencies(name, &old) {
+            self.moves = format!("Dependencies of dependencies move to {name} {new} too.");
+        }
+        Ok(())
+    }
     fn shared_update(&mut self, info: &Workspace, d: &Declaration, version: &str) -> Outcome<()> {
         let Some(requirement) = new_requirement(&d.req, version)? else {
             self.commands
@@ -530,13 +629,17 @@ impl Plan {
         self,
         project: &host::Project,
         token: &Value,
+        confirmed: Option<&str>,
         task: &host::Task,
     ) -> Outcome<Value> {
         if self.batch && Cooldown::read()?.is_some() {
             return Err("Update all is disabled during a release cooldown.".into());
         }
         if token != &self.token || project.root().map_err(explain)? != self.root {
-            return Err("Preview the changes again.".into());
+            return Err(EXPIRED.into());
+        }
+        if !self.skips_review() && confirmed != Some(self.token.as_str()) {
+            return Err("Confirm this change in the review first.".into());
         }
         for (path, text) in &self.before {
             check_saved(project, path, text)?;
@@ -556,9 +659,12 @@ impl Plan {
             }
             if let Some((name, version)) = &self.precise {
                 let lock = project.read_file(LOCK).map_err(explain)?;
-                let from = locked(&lock, name, version)?.ok_or_else(|| {
-                    format!("Cargo locked no {name} version compatible with {version}.")
-                })?;
+                let from = locked(&lock, name, version)?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        format!("Cargo locked no {name} version compatible with {version}.")
+                    })?;
                 let version = version.to_string();
                 if from != version {
                     let cmd = precise(&format!("{name}@{from}"), &version);
@@ -588,7 +694,14 @@ impl Plan {
                 output
             };
         }
-        Ok(json!({"diff":changes.chars().take(60000).collect::<String>(),"error":error}))
+        let moves = if error.is_none() {
+            self.moves.as_str()
+        } else {
+            ""
+        };
+        Ok(
+            json!({"diff":changes.chars().take(60000).collect::<String>(),"error":error,"moves":moves}),
+        )
     }
     /// Puts back what a failed apply changed, file by file, and returns what the
     /// user has to know: each file it could not restore, and a new lockfile.
@@ -642,6 +755,14 @@ impl Plan {
 /// Whether Cargo treats the two versions as compatible, so it keeps only one.
 pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
     a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
+}
+
+/// One `=`, `^` or `~` requirement. Lists, wildcards and ranges open the review.
+fn plain(requirement: &str) -> bool {
+    use semver::Op::{Caret, Exact, Tilde};
+    semver::VersionReq::parse(requirement).is_ok_and(
+        |r| matches!(r.comparators.as_slice(), [c] if matches!(c.op, Exact | Caret | Tilde)),
+    )
 }
 
 /// `None` when `requirement` already admits `version`, else the one to write.

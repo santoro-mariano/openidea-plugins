@@ -208,8 +208,8 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
     Ok(locked)
 }
 
-/// The crates.io version of `name` in the lockfile that is compatible with `version`.
-pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Option<String>> {
+/// The crates.io versions of `name` in the lockfile that are compatible with `version`.
+pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Vec<String>> {
     let doc = parse(text)?;
     let packages = doc.get("package").and_then(Item::as_array_of_tables);
     Ok(packages
@@ -220,8 +220,9 @@ pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Opti
                 && p.get("name").and_then(Item::as_str) == Some(name)
         })
         .filter_map(|p| p.get("version").and_then(Item::as_str))
-        .find(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, version)))
-        .map(str::to_owned))
+        .filter(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, version)))
+        .map(str::to_owned)
+        .collect())
 }
 
 fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {
@@ -289,6 +290,15 @@ impl Workspace {
                 .push(format!("{id} · {title}"));
         }
         Some(audit)
+    }
+
+    /// Whether a crate outside the workspace depends on one of these versions.
+    pub fn used_by_dependencies(&self, name: &str, versions: &[&str]) -> bool {
+        self.transitive.iter().any(|d| {
+            d["name"] == name
+                && d["registry"] == true
+                && versions.iter().any(|v| d["version"] == *v)
+        })
     }
 
     pub fn candidates(&self) -> impl Iterator<Item = &Dependency> {
