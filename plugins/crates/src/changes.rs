@@ -3,8 +3,8 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
-    Declaration, Dependency, LOCK, LockedVersions, ROOT, admits, admitted, disk_text, inherits,
-    locked, locked_anywhere, locked_versions, parse, same_line, section,
+    Declaration, Dependency, LOCK, LockedVersions, REGISTRY, ROOT, admits, admitted, disk_text,
+    inherits, locked, locked_anywhere, locked_versions, parse, same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -303,8 +303,8 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
     };
     let left = change.versions_left();
     let reached = |v: &semver::Version| same_line(v, &new) || left.contains(v);
-    let locked = match info.files.get(LOCK) {
-        Some(lock) => locked(lock, name)?,
+    let locked = match info.lockfile()? {
+        Some(lock) => locked(&lock, name),
         None => vec![],
     };
     let mut others = vec![];
@@ -505,12 +505,11 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         && let Some(change) = &plan.change
         && let Some(version) = change.version()
     {
-        let name = &plan.name;
+        let (name, lock) = (&plan.name, info.lockfile()?);
         output.push(format!("$ cargo update -p {name} --precise {version}"));
         for old in change.versions_left() {
-            output.push(format!(
-                "$ cargo update -p {name}@{old} --precise {version}"
-            ));
+            let spec = package_spec(lock.as_ref(), name, &old.to_string());
+            output.push(format!("$ cargo update -p {spec} --precise {version}"));
         }
     }
     let names: BTreeMap<_, _> = info.members.iter().map(|(m, p)| (p, m.as_str())).collect();
@@ -552,24 +551,26 @@ impl Plan {
 
     fn batch(&mut self, info: &Workspace, r: &Request, review: &mut Review) -> Outcome<()> {
         let scope = r.scope.as_deref().ok_or("Missing scope")?;
-        let allowed: BTreeSet<_> = info
+        let allowed: BTreeMap<_, _> = info
             .candidates()
             .filter(|d| {
                 scope.is_empty() || d.member == scope || (scope == ":workspace" && d.shared)
             })
-            .map(|d| format!("{}@{}", d.name, d.version))
+            .map(|d| (format!("{}@{}", d.name, d.version), d))
             .collect();
-        if r.specs.is_empty() || !info.files.contains_key(LOCK) {
+        let lock = info.lockfile()?;
+        if r.specs.is_empty() || lock.is_none() {
             return Err("Choose available updates with a lockfile.".into());
         }
         let mut cmd = words(&["update"]);
         let mut seen = BTreeSet::new();
         for spec in &r.specs {
-            if !allowed.contains(spec) {
-                return Err("Dependencies changed. Refresh and preview again.".into());
-            }
+            let d = allowed
+                .get(spec)
+                .ok_or("Dependencies changed. Refresh and preview again.")?;
             if seen.insert(spec) {
-                cmd.extend(words(&["-p", spec]));
+                let spec = package_spec(lock.as_ref(), &d.name, &d.version);
+                cmd.extend(words(&["-p", &spec]));
             }
         }
         self.commands.push(cmd);
@@ -911,11 +912,11 @@ impl Plan {
             self.quick = complete && entries.iter().all(|e| plain(&e.requirement));
             return Ok(());
         };
-        let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
+        let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.lockfile()?) else {
             return Ok(());
         };
         let not_newer = |v: &semver::Version| v.cmp_precedence(&new) != Ordering::Greater;
-        let mut held = locked(lock, &self.name)?;
+        let mut held = locked(&lock, &self.name);
         held.retain(|v| same_line(v, &new));
         self.quick = complete
             && !others.iter().any(|(_, fate)| fate.needs_review())
@@ -1001,11 +1002,9 @@ impl Plan {
                 members.join(", ")
             ));
         }
-        if let (Change::Installs { .. }, Some(new), Some(lock)) =
-            (change, &new, info.files.get(LOCK))
-        {
+        if let (Change::Installs { .. }, Some(new), Some(lock)) = (change, &new, info.lockfile()?) {
             let left = change.versions_left();
-            let mut old = locked(lock, name)?;
+            let mut old = locked(&lock, name);
             old.retain(|v| {
                 left.contains(v) || same_line(v, new) && v.cmp_precedence(new) != Ordering::Equal
             });
@@ -1050,8 +1049,8 @@ impl Plan {
         adds: Vec<Add>,
     ) -> Outcome<()> {
         if rewritten.is_none() && adds.is_empty() {
-            self.commands
-                .push(precise(&format!("{}@{}", d.name, d.version), version));
+            let spec = package_spec(info.lockfile()?.as_ref(), &d.name, &d.version);
+            self.commands.push(precise(&spec, version));
             return Ok(());
         }
         if let Some(requirement) = rewritten {
@@ -1142,11 +1141,12 @@ impl Plan {
             self.requirements = true;
             return Ok(());
         }
+        let lock = info.lockfile()?;
         for from in installed {
             let spec = if from.is_empty() || from.contains(',') {
                 r.name.clone()
             } else {
-                format!("{}@{from}", r.name)
+                package_spec(lock.as_ref(), &r.name, from)
             };
             self.commands.push(precise(&spec, version));
         }
@@ -1346,17 +1346,23 @@ impl Plan {
                 if self.has_version(entry, &found, &new) {
                     break;
                 }
+                let doc = parse(&lock)?;
+                let crates_io = locked(&doc, name);
                 let from = found.iter().find(|v| {
-                    **v != new && (same_line(v, &new) || left.contains(v)) && !moved.contains(*v)
+                    **v != new
+                        && (same_line(v, &new) || left.contains(v))
+                        && crates_io.contains(v)
+                        && !moved.contains(*v)
                 });
                 if let Some(from) = from {
-                    let cmd = precise(&format!("{name}@{from}"), &new.to_string());
+                    let spec = package_spec(Some(&doc), name, &from.to_string());
+                    let cmd = precise(&spec, &new.to_string());
                     output.push_str(&run(project, &cmd, task)?);
                     moved.insert(from.clone());
                     continue;
                 }
                 return Err(
-                    if !locked_anywhere(&lock, name)?
+                    if !locked_anywhere(&doc, name)
                         .iter()
                         .any(|v| same_line(v, &new))
                     {
@@ -1538,6 +1544,22 @@ fn set_requirement(doc: &mut DocumentMut, key: &str, requirement: &str) -> Outco
     *value = requirement.into();
     *value.decor_mut() = decor;
     Ok(true)
+}
+
+/// Names a package of Cargo.lock for `cargo update -p`. A fork can have the
+/// version too, so a crates.io package is named with its source. One that a
+/// patch supplies has no such name and gets its version only. Cargo refuses that
+/// when the patch and a member's own source are at the same version.
+fn package_spec(lock: Option<&DocumentMut>, name: &str, version: &str) -> String {
+    let listed = lock.is_some_and(|lock| {
+        let versions = locked(lock, name);
+        versions.iter().any(|v| v.to_string() == version)
+    });
+    if listed {
+        format!("{REGISTRY}#{name}@{version}")
+    } else {
+        format!("{name}@{version}")
+    }
 }
 
 fn precise(spec: &str, version: &str) -> Vec<String> {

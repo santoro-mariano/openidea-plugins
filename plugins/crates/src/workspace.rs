@@ -2,7 +2,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
-const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
+pub const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 pub const ROOT: &str = "Cargo.toml";
 pub const LOCK: &str = "Cargo.lock";
 
@@ -247,21 +247,20 @@ pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
 }
 
 /// The crates.io versions of `name` in the lockfile.
-pub fn locked(text: &str, name: &str) -> Outcome<Vec<semver::Version>> {
-    packages_named(text, name, |source| source == Some(REGISTRY))
+pub fn locked(lock: &DocumentMut, name: &str) -> Vec<semver::Version> {
+    packages_named(lock, name, |source| source == Some(REGISTRY))
 }
 /// The versions of `name` in the lockfile, from any source.
-pub fn locked_anywhere(text: &str, name: &str) -> Outcome<Vec<semver::Version>> {
-    packages_named(text, name, |_| true)
+pub fn locked_anywhere(lock: &DocumentMut, name: &str) -> Vec<semver::Version> {
+    packages_named(lock, name, |_| true)
 }
 fn packages_named(
-    text: &str,
+    lock: &DocumentMut,
     name: &str,
     from: impl Fn(Option<&str>) -> bool,
-) -> Outcome<Vec<semver::Version>> {
-    let doc = parse(text)?;
-    let packages = doc.get("package").and_then(Item::as_array_of_tables);
-    Ok(packages
+) -> Vec<semver::Version> {
+    let packages = lock.get("package").and_then(Item::as_array_of_tables);
+    packages
         .into_iter()
         .flat_map(|packages| packages.iter())
         .filter(|p| {
@@ -270,7 +269,7 @@ fn packages_named(
         })
         .filter_map(|p| p.get("version").and_then(Item::as_str))
         .filter_map(|v| semver::Version::parse(v).ok())
-        .collect())
+        .collect()
 }
 
 fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {
@@ -338,6 +337,11 @@ impl Workspace {
                 .push(format!("{id} · {title}"));
         }
         Some(audit)
+    }
+
+    /// Cargo.lock as it was loaded, when there is one.
+    pub fn lockfile(&self) -> Outcome<Option<DocumentMut>> {
+        self.files.get(LOCK).map(|text| parse(text)).transpose()
     }
 
     /// Whether a crate outside the workspace depends on one of these versions.

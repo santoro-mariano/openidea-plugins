@@ -73,6 +73,8 @@ struct Setup {
     b: &'static str,
     /// A third member, when not empty.
     c: &'static str,
+    /// The version of a `sample` in the folder `mine`, for members to name.
+    fork: &'static str,
     lock: &'static str,
     /// One package `a` at the root, without `[workspace]`.
     single: bool,
@@ -86,12 +88,24 @@ impl Default for Setup {
             a: "",
             b: "",
             c: "",
+            fork: "",
             lock: "1.0.0",
             single: false,
             mock_lock: true,
             write: true,
         }
     }
+}
+
+/// A `sample` of our own, at this version.
+fn write_sample(dir: &Path, version: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        format!("[package]\nname = 'sample'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
+    )
+    .unwrap();
 }
 
 impl Setup {
@@ -129,10 +143,15 @@ impl Setup {
         let mut packages = vec![("a", ROOT, self.a)];
         if !self.single {
             let third = if self.c.is_empty() { "" } else { ", 'c'" };
+            let mut exclude = "";
+            if !self.fork.is_empty() {
+                exclude = "exclude = ['mine']\n";
+                write_sample(&dir.join("mine"), self.fork);
+            }
             files.push((
                 ROOT,
                 format!(
-                    "[workspace]\nmembers = ['a', 'b'{third}]\nresolver = '3'\n[workspace.dependencies]\n{}",
+                    "[workspace]\nmembers = ['a', 'b'{third}]\n{exclude}resolver = '3'\n[workspace.dependencies]\n{}",
                     self.shared
                 ),
             ));
@@ -163,9 +182,10 @@ impl Setup {
         run(&["generate-lockfile"]);
         if fs::read_to_string(dir.join(LOCK))
             .unwrap()
-            .contains("version = \"1.2.0\"")
+            .contains(&format!("version = \"1.2.0\"\nsource = \"{REG}\""))
         {
-            run(&["update", "-p", "sample@1.2.0", "--precise", self.lock]);
+            let spec = format!("{REG}#sample@1.2.0");
+            run(&["update", "-p", &spec, "--precise", self.lock]);
         }
         let mut paths: Vec<_> = files.iter().map(|(path, _)| *path).collect();
         if self.mock_lock {
@@ -269,14 +289,7 @@ impl Fixture {
     }
     /// Replaces crates.io's `sample` with a folder at this version.
     fn patch(&self, version: &str) {
-        let dir = self.disk.dir.join("patched");
-        fs::create_dir_all(dir.join("src")).unwrap();
-        fs::write(dir.join("src/lib.rs"), "").unwrap();
-        fs::write(
-            dir.join("Cargo.toml"),
-            format!("[package]\nname = 'sample'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
-        )
-        .unwrap();
+        write_sample(&self.disk.dir.join("patched"), version);
         self.append(ROOT, "[patch.crates-io]\nsample = { path = 'patched' }\n");
         self.cargo(&["generate-lockfile"]);
     }
@@ -2260,4 +2273,138 @@ fn real_cargo_updates_an_optional_entry_that_is_off_with_all() {
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(f.locked(), ["1.2.0"]);
     assert!(disk(&f.host, "a/Cargo.toml").ends_with(entry));
+}
+
+/// `b` has a `sample` from a folder, for its tests.
+const FORK: &str = "[dev-dependencies]\nmine = { package = 'sample', path = '../mine' }\n";
+
+fn update_all(specs: &[&str]) -> Value {
+    json!({"action":"updateAll","scope":"","specs":specs})
+}
+
+/// Cargo.lock has the version from crates.io and from the folder.
+#[test]
+fn real_cargo_updates_beside_a_fork_at_the_same_version() {
+    let own = "sample = '1.0'\n";
+    let mut results = vec![];
+    let mut expected = vec![];
+    for (case, fork, shared_req, a, msg, after) in [
+        (
+            "the newest compatible one",
+            "1.2.0",
+            "",
+            own,
+            member("upgrade", &["a"], "1.1.0"),
+            "1.1.0",
+        ),
+        (
+            "the newest of the new line",
+            "2.1.0",
+            "",
+            own,
+            member("upgrade", &["a"], "2.0.0"),
+            "2.0.0",
+        ),
+        (
+            "the same for the workspace",
+            "2.1.0",
+            own,
+            INHERIT,
+            shared("2.0.0"),
+            "2.0.0",
+        ),
+        (
+            "the locked one",
+            "1.0.0",
+            own,
+            INHERIT,
+            shared("1.1.0"),
+            "1.1.0",
+        ),
+        (
+            "the locked one, from a member",
+            "1.0.0",
+            own,
+            INHERIT,
+            member("upgrade", &["a"], "1.1.0"),
+            "1.1.0",
+        ),
+        (
+            "update all",
+            "1.0.0",
+            "",
+            own,
+            update_all(&["sample@1.0.0"]),
+            "1.2.0",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b: FORK,
+            fork,
+            ..Setup::default()
+        }
+        .build();
+        let applied = preview(&f.host, &mut f.panel, msg)
+            .and_then(|plan| apply(&f.host, &mut f.panel, &plan));
+        results.push((case, applied.map(|r| r["error"].clone()), f.locked()));
+        let mut locked = vec![fork.to_owned(), after.to_owned()];
+        locked.sort();
+        expected.push((case, Ok(Value::Null), locked));
+    }
+    assert_eq!(results, expected);
+}
+
+#[test]
+fn real_cargo_updates_a_range_beside_a_fork_at_the_version_left() {
+    // With the pin of `c` the new requirement comes first, and then this command.
+    for c in ["", PIN] {
+        let mut f = Setup {
+            shared: RANGE,
+            a: INHERIT,
+            b: FORK,
+            c,
+            fork: "2.1.0",
+            ..Setup::default()
+        }
+        .build();
+        let plan = preview(&f.host, &mut f.panel, shared("1.1.0")).unwrap();
+        let command = format!("$ cargo update -p {REG}#sample@2.1.0 --precise 1.1.0");
+        let shown = plan["preview"].as_str().unwrap();
+        assert!(shown.contains(&command), "{c}: {shown}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{c}: {result}");
+        assert_eq!(f.locked(), ["1.1.0", "2.1.0"], "{c}");
+    }
+}
+
+/// A package from a patch has no crates.io name in Cargo's commands.
+#[test]
+fn real_cargo_names_a_patched_package_by_its_version() {
+    for (case, shared_req, a, msg) in [
+        (
+            "update all",
+            "",
+            "sample = '1.0'\n",
+            update_all(&["sample@1.1.0"]),
+        ),
+        (
+            "an inherited one",
+            "sample = '1.0'\n",
+            INHERIT,
+            choose("upgrade", &["a"], "1.1.0", &["std"], None),
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            ..Setup::default()
+        }
+        .build();
+        f.patch("1.1.0");
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(f.locked(), ["1.1.0"], "{case}");
+    }
 }

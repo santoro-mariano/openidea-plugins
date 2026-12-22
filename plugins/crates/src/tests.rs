@@ -366,6 +366,8 @@ fn batch_and_single_update_dry_runs() {
     let h = fixture();
     let mut p = Panel::default();
     let spec = "sample@1.0.0-beta.1";
+    let full = format!("{REG}#{spec}");
+    let full = full.as_str();
     for (scope, specs) in [
         ("b", json!([spec])),
         ("", json!([])),
@@ -389,17 +391,17 @@ fn batch_and_single_update_dry_runs() {
     .unwrap();
     assert_eq!(
         h.process_runs().last().unwrap().args,
-        ["update", "-p", spec, "--dry-run"]
+        ["update", "-p", full, "--dry-run"]
     );
     apply(&h, &mut p, &plan).unwrap();
     assert_eq!(
         h.process_runs().last().unwrap().args,
-        ["update", "-p", spec]
+        ["update", "-p", full]
     );
     preview(&h,&mut p,json!({"action":"update","name":"sample","kind":"normal","destination":"root","version":"1.0.1"})).unwrap();
     assert_eq!(
         h.process_runs().last().unwrap().args,
-        ["update", "-p", spec, "--precise", "1.0.1", "--dry-run"]
+        ["update", "-p", full, "--precise", "1.0.1", "--dry-run"]
     );
 }
 #[test]
