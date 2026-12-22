@@ -935,6 +935,8 @@ impl Plan {
         let unchanged = after.as_ref() == Ok(&self.before);
         // Why Undo is not offered, empty when it is.
         let undo = match &after {
+            // The change before this one is still the last that altered a file.
+            Ok(_) if error.is_none() && unchanged => String::new(),
             Ok(after) if error.is_none() => self.keep(after),
             _ => "Undo is not offered: the change failed.".into(),
         };

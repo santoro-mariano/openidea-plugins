@@ -29,9 +29,6 @@ fn path(root: &str) -> Outcome<String> {
 
 /// Replaces the record of `root`, or returns why Undo cannot be offered.
 pub fn save(root: &str, files: BTreeMap<String, (String, String)>) -> Outcome<()> {
-    if files.values().all(|(before, after)| before == after) {
-        return Err("no file changed.".into());
-    }
     let record = UndoRecord {
         root: root.into(),
         files,

@@ -125,21 +125,40 @@ fn undo_puts_back_what_it_wrote_when_a_write_fails() {
     refused(&h, &mut p, "Could not undo a/Cargo.toml.");
 }
 
+/// Applies an update that alters no file, because the fake Cargo writes none.
+fn unchanged(h: &MockHost, p: &mut Panel) {
+    let update = json!({"action":"updateAll","scope":":workspace","specs":["sample@1.0.0-beta.1"]});
+    let plan = preview(h, p, update).unwrap();
+    let reply = apply(h, p, &plan).unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["unchanged"], true);
+    assert_eq!(reply["undo"], "");
+}
+
 #[test]
-fn undo_is_not_offered_when_nothing_can_be_undone() {
-    // No file changed: the record of the change before goes too.
+fn a_change_that_alters_no_file_keeps_the_one_before() {
     let h = fixture();
     let mut p = Panel::default();
-    let update = json!({"action":"updateAll","scope":":workspace","specs":["sample@1.0.0-beta.1"]});
+    let before = files(&h);
+    let plan = preview(&h, &mut p, membership(json!({"b":true}))).unwrap();
+    assert_eq!(apply(&h, &mut p, &plan).unwrap()["undo"], "");
+    assert_ne!(files(&h), before);
+    unchanged(&h, &mut p);
+    assert_eq!(undo(&h, &mut p).unwrap()["undone"], true);
+    assert_eq!(files(&h), before);
+}
+
+#[test]
+fn undo_is_not_offered_when_nothing_can_be_undone() {
+    // The files were put back by hand, so the record no longer matches them.
+    let h = fixture();
+    let mut p = Panel::default();
     let plan = preview(&h, &mut p, remove()).unwrap();
     apply(&h, &mut p, &plan).unwrap();
     h.add_file(ROOT, ROOT_TEXT);
     h.add_file("a/Cargo.toml", A);
-    let plan = preview(&h, &mut p, update).unwrap();
-    let reply = apply(&h, &mut p, &plan).unwrap();
-    assert_eq!(reply["undo"], "Undo is not offered: no file changed.");
-    assert_eq!(reply["unchanged"], true);
-    refused(&h, &mut p, NOTHING);
+    unchanged(&h, &mut p);
+    refused(&h, &mut p, "Cargo.toml changed or has unsaved edits");
 
     let h = fixture();
     let large = format!("{ROOT_TEXT}# {}\r\n", "x".repeat(2 * 1024 * 1024));
