@@ -3,8 +3,8 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
-    Declaration, Dependency, LOCK, LockedVersions, REGISTRY, ROOT, admits, admitted, disk_text,
-    inherits, locked, locked_anywhere, locked_versions, parse, same_line, section,
+    Declaration, Dependency, LOCK, Locked, LockedVersions, REGISTRY, ROOT, admits, admitted,
+    disk_text, inherits, locked, locked_anywhere, locked_versions, parse, same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -195,30 +195,52 @@ struct Use {
     requirement: String,
     /// The change promises this entry the chosen version.
     promised: bool,
-    /// The member also has the crate from Git, a folder or another registry.
-    elsewhere: bool,
+    /// The sources other than crates.io that the member names for the crate. A
+    /// folder is one without a name.
+    sources: BTreeSet<Option<String>>,
 }
 impl Use {
     /// The versions Cargo.lock lists for the member that this entry can use. A
-    /// patch gives a crates.io entry a package from another source. Beside an
-    /// entry that names such a source itself, that package counts only when
-    /// nothing else fits.
+    /// patch gives a crates.io entry a package from another source.
+    ///
+    /// When the member names a source of its own too and several versions fit,
+    /// the packages from the sources it names belong to those entries. Cargo.lock
+    /// does not say which folder a package comes from, so with a folder, or a
+    /// source that has no package there, only crates.io packages count.
+    ///
+    /// So a member's own folder beside a patch fails when both fit. A member with
+    /// two crates.io entries of the crate and a source of its own, where a patch
+    /// replaces one of the two, can be judged by the version of the other. Two
+    /// patches of one crate are not told apart.
     fn found(&self, name: &str, lock: &LockedVersions) -> Vec<semver::Version> {
         let key = (self.member.clone(), self.package.clone(), name.to_owned());
-        let listed = |registry_only: bool| -> BTreeSet<_> {
-            let packages = lock.get(&key).into_iter().flatten();
+        let packages: Vec<_> = lock.get(&key).into_iter().flatten().collect();
+        let fits = |counts: &dyn Fn(&Locked) -> bool| -> BTreeSet<_> {
+            let packages = packages.iter().filter(|p| counts(p));
             packages
-                .filter(|p| p.registry || !registry_only)
                 .filter_map(|p| semver::Version::parse(&p.version).ok())
                 .filter(|v| admits(&self.requirement, v))
                 .collect()
         };
-        let mut found = listed(false);
-        if self.elsewhere && found.len() > 1 {
-            found = listed(true);
+        let mut found = fits(&|_| true);
+        if !self.sources.is_empty() && found.len() > 1 {
+            let named = |p: &Locked, source: &Option<String>| {
+                source.is_some() && repository(&p.source) == repository(source)
+            };
+            let mut sources = self.sources.iter();
+            found = if sources.all(|s| packages.iter().any(|p| named(p, s))) {
+                fits(&|p| !self.sources.iter().any(|s| named(p, s)))
+            } else {
+                fits(&Locked::registry)
+            };
         }
         found.into_iter().collect()
     }
+}
+
+/// A source without its branch, tag or commit, which Cargo.lock writes escaped.
+fn repository(source: &Option<String>) -> Option<&str> {
+    source.as_deref()?.split(['?', '#']).next()
 }
 
 /// A dependency entry the user selected.
@@ -359,10 +381,12 @@ fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) 
         package: info.member_versions[member].clone(),
         requirement: requirement.into(),
         promised,
-        elsewhere: info
+        sources: info
             .deps
             .iter()
-            .any(|d| d.name == name && d.member == *member && !d.registry),
+            .filter(|d| d.name == name && d.member == *member && !d.registry)
+            .map(|d| d.source.clone())
+            .collect(),
     };
     let old = info.deps.iter().filter(|d| d.name == name && d.registry);
     old.map(|d| {
@@ -1738,7 +1762,6 @@ fn remove_uses(parent: &mut Item, key: &str) -> bool {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
-    use workspace::Locked;
 
     #[test]
     fn a_lockfile_no_command_touched_stays_as_edited() {
@@ -1977,7 +2000,7 @@ mod tests {
                 package: "0.1.0".into(),
                 requirement: requirement.into(),
                 promised: true,
-                elsewhere: false,
+                sources: BTreeSet::new(),
             };
             let plan = Plan {
                 uses: vec![entry("a", requirement), entry(member, other)],
@@ -1995,38 +2018,78 @@ mod tests {
 
     #[test]
     fn a_package_of_an_own_source_is_not_a_patch() {
-        let package = |version: &str, registry| Locked {
+        const MAIN: &str = "git+https://example.org/sample?branch=main";
+        const OTHER: &str = "git+https://example.org/other";
+        let package = |version: &str, source: &str| Locked {
             version: version.into(),
-            registry,
+            source: (!source.is_empty()).then(|| source.into()),
         };
-        let (range, git, crates_io) = (">=1, <3", false, true);
-        for (case, requirement, elsewhere, packages, expected) in [
+        let range = ">=1, <3";
+        for (case, requirement, sources, packages, expected) in [
             (
                 "a patch beside crates.io",
                 range,
-                false,
-                [package("1.1.0", git), package("2.0.0", crates_io)],
+                &[][..],
+                [package("1.1.0", MAIN), package("2.0.0", REGISTRY)],
                 &["1.1.0", "2.0.0"][..],
             ),
             (
                 "an own source beside crates.io",
                 range,
-                true,
-                [package("1.1.0", git), package("2.0.0", crates_io)],
+                &[MAIN],
+                [package("1.1.0", MAIN), package("2.0.0", REGISTRY)],
                 &["2.0.0"],
             ),
             (
                 "a patch beside an own source",
                 "=1.1.0",
-                true,
-                [package("1.1.0", git), package("2.0.0", git)],
+                &[MAIN],
+                [package("1.1.0", MAIN), package("2.0.0", MAIN)],
                 &["1.1.0"],
             ),
             (
                 "either could be the patch",
                 range,
-                true,
-                [package("1.1.0", git), package("2.0.0", git)],
+                &["git+https://example.org/sample?branch=feat/x"],
+                [
+                    package("1.1.0", "git+https://example.org/sample?branch=feat%2Fx"),
+                    package("2.0.0", MAIN),
+                ],
+                &[],
+            ),
+            (
+                "a patch from another repository",
+                range,
+                &[MAIN],
+                [package("1.1.0", MAIN), package("2.0.0", OTHER)],
+                &["2.0.0"],
+            ),
+            (
+                "a folder patch beside an own source",
+                range,
+                &[MAIN],
+                [package("1.1.0", MAIN), package("2.0.0", "")],
+                &["2.0.0"],
+            ),
+            (
+                "a named source without a package",
+                range,
+                &[OTHER],
+                [package("1.1.0", MAIN), package("2.0.0", REGISTRY)],
+                &["2.0.0"],
+            ),
+            (
+                "one of two named sources without a package",
+                range,
+                &[MAIN, OTHER],
+                [package("1.1.0", MAIN), package("2.0.0", "")],
+                &[],
+            ),
+            (
+                "an own folder",
+                range,
+                &[""],
+                [package("1.1.0", ""), package("2.0.0", MAIN)],
                 &[],
             ),
         ] {
@@ -2035,7 +2098,10 @@ mod tests {
                 package: "0.1.0".into(),
                 requirement: requirement.into(),
                 promised: true,
-                elsewhere,
+                sources: sources
+                    .iter()
+                    .map(|s| (!s.is_empty()).then(|| s.to_string()))
+                    .collect(),
             };
             let key = ("a".into(), "0.1.0".into(), "sample".into());
             let lock = LockedVersions::from([(key, BTreeSet::from(packages))]);

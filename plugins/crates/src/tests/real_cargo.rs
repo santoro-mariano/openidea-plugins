@@ -41,11 +41,14 @@ pub fn sync_in(args: &[String]) {
 }
 
 fn real(dir: &Path, args: &[String]) -> ProcessOutput {
+    run_cargo(dir, args, true)
+}
+fn run_cargo(dir: &Path, args: &[String], offline: bool) -> ProcessOutput {
     let out = Command::new(env!("CARGO"))
         .args(args)
         .current_dir(dir)
         .env("CARGO_HOME", dir.join("home"))
-        .env("CARGO_NET_OFFLINE", "true")
+        .env("CARGO_NET_OFFLINE", offline.to_string())
         .output()
         .unwrap();
     ProcessOutput {
@@ -106,6 +109,40 @@ fn write_sample(dir: &Path, version: &str) {
         format!("[package]\nname = 'sample'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
     )
     .unwrap();
+}
+
+/// A Git repository with one branch for each version of `sample`. Its commits
+/// are signed with a key made here, whatever the user's Git configuration says.
+fn repository(dir: &Path, branches: &[(&str, &str)]) -> String {
+    let folder = dir.join("repository");
+    let (config, key) = (dir.join("gitconfig"), dir.join("key"));
+    let run = |program: &str, args: &[&str]| {
+        let out = Command::new(program)
+            .args(args)
+            .current_dir(&folder)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{program} {args:?} {stderr}");
+    };
+    fs::create_dir_all(&folder).unwrap();
+    let path = key.to_str().unwrap();
+    run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", path]);
+    fs::write(
+        &config,
+        format!("[user]\n\tname = Test\n\temail = test@example.org\n\tsigningkey = \"{path}\"\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"),
+    )
+    .unwrap();
+    run("git", &["init", "-q", "-b", "first"]);
+    for (branch, version) in branches {
+        run("git", &["checkout", "-q", "-B", branch]);
+        write_sample(&folder, version);
+        run("git", &["add", "."]);
+        run("git", &["commit", "-q", "-m", version]);
+    }
+    format!("file://{}", folder.display())
 }
 
 impl Setup {
@@ -285,6 +322,14 @@ impl Fixture {
         sync_out();
         let out = real(&self.disk.dir, &args);
         assert_eq!(out.status, Some(0), "{args:?} {}", out.stderr);
+        sync_in(&args);
+    }
+    /// Writes Cargo.lock again. Only here may Cargo fetch a Git repository.
+    fn fetch(&self) {
+        let args = words(&["generate-lockfile"]);
+        sync_out();
+        let out = run_cargo(&self.disk.dir, &args, false);
+        assert_eq!(out.status, Some(0), "{}", out.stderr);
         sync_in(&args);
     }
     /// Replaces crates.io's `sample` with a folder at this version.
@@ -2406,5 +2451,67 @@ fn real_cargo_names_a_patched_package_by_its_version() {
         let result = f.change(msg);
         assert!(result["error"].is_null(), "{case}: {result}");
         assert_eq!(f.locked(), ["1.1.0"], "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_tells_a_patch_from_a_git_entry_of_the_member() {
+    for branch in ["main", "feat/x"] {
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            ..Setup::default()
+        }
+        .build();
+        let url = repository(&f.disk.dir, &[(branch, "2.1.0")]);
+        f.append(
+            "a/Cargo.toml",
+            &format!("[dev-dependencies]\nmine = {{ package = 'sample', git = '{url}', branch = '{branch}' }}\n"),
+        );
+        f.fetch();
+        f.patch("2.0.0");
+        let result = f.change(member("upgrade", &["a"], "2.0.0"));
+        assert!(result["error"].is_null(), "{branch}: {result}");
+        assert_eq!(f.locked(), ["2.0.0", "2.1.0"], "{branch}");
+    }
+}
+
+/// The patch and the member's own source both fit, and nothing tells them apart.
+#[test]
+fn real_cargo_fails_when_a_patch_and_an_own_source_look_the_same() {
+    let git = |url: &str, branch: &str| format!("{{ git = '{url}', branch = '{branch}' }}");
+    let folder = "[dev-dependencies]\nmine = { package = 'sample', path = '../mine' }\n";
+    for (case, own_git, patch_git) in [
+        ("two branches of one repository", true, true),
+        ("an own folder beside a Git patch", false, true),
+        ("an own folder beside a folder patch", false, false),
+    ] {
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            fork: "2.1.0",
+            ..Setup::default()
+        }
+        .build();
+        let url = repository(&f.disk.dir, &[("main", "2.1.0"), ("patch", "2.0.0")]);
+        let own = if own_git {
+            format!("[dev-dependencies.mine]\npackage = 'sample'\ngit = '{url}'\nbranch = 'main'\n")
+        } else {
+            folder.to_owned()
+        };
+        f.append("a/Cargo.toml", &own);
+        if patch_git {
+            let patch = git(&url, "patch");
+            f.append(ROOT, &format!("[patch.crates-io]\nsample = {patch}\n"));
+            f.fetch();
+        } else {
+            f.patch("2.0.0");
+        }
+        let before = f.files();
+        let result = f.change(member("upgrade", &["a"], "2.0.0"));
+        assert_eq!(
+            error(&result),
+            "Cargo.lock does not show which sample version a uses.",
+            "{case}"
+        );
+        assert_eq!(f.files(), before, "{case}");
     }
 }

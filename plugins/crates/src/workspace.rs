@@ -65,6 +65,9 @@ pub struct Dependency {
     pub req: String,
     pub shared: bool,
     pub registry: bool,
+    /// Where the entry says the crate comes from. A folder has no source.
+    #[serde(skip)]
+    pub source: Option<String>,
     pub target: Option<String>,
     git: bool,
     optional: bool,
@@ -160,8 +163,14 @@ fn git(source: &Option<String>) -> bool {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Locked {
     pub version: String,
+    /// As an entry of a member names it, without the commit. A folder has none.
+    pub source: Option<String>,
+}
+impl Locked {
     /// It comes from crates.io, not from a folder, Git or another registry.
-    pub registry: bool,
+    pub fn registry(&self) -> bool {
+        self.source.as_deref() == Some(REGISTRY)
+    }
 }
 pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<Locked>>;
 /// The versions the lockfile lists for each member, by the member's name and
@@ -175,20 +184,17 @@ pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
         let value = p.get(key).and_then(Item::as_str).map(str::to_owned);
         value.ok_or(missing.to_owned())
     };
-    // A dependency names a Git source without the commit.
-    let source = |p: &toml_edit::Table| {
-        let source = p.get("source").and_then(Item::as_str)?;
-        Some(source.split('#').next().unwrap_or(source).to_owned())
-    };
-    let mut known: BTreeMap<String, Vec<(Locked, Option<String>)>> = BTreeMap::new();
+    let mut known: BTreeMap<String, Vec<Locked>> = BTreeMap::new();
     for p in packages {
-        let source = source(p);
-        let package = Locked {
-            version: field(p, "version", "Bad lockfile version")?,
-            registry: source.as_deref() == Some(REGISTRY),
-        };
+        // A dependency names a Git source without the commit.
+        let source = p.get("source").and_then(Item::as_str);
+        let source = source.map(|s| s.split('#').next().unwrap_or(s).to_owned());
+        let version = field(p, "version", "Bad lockfile version")?;
         let name = field(p, "name", "Bad lockfile name")?;
-        known.entry(name).or_default().push((package, source));
+        known
+            .entry(name)
+            .or_default()
+            .push(Locked { version, source });
     }
     for p in packages.iter().filter(|p| !p.contains_key("source")) {
         let deps = p.get("dependencies").and_then(Item::as_array);
@@ -201,16 +207,16 @@ pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
                 .get(name)
                 .into_iter()
                 .flatten()
-                .filter(|(package, source)| {
+                .filter(|package| {
                     version.is_none_or(|v| package.version == v)
-                        && from.is_none_or(|from| source.as_deref() == Some(from))
+                        && from.is_none_or(|from| package.source.as_deref() == Some(from))
                 })
                 .collect();
             // Cargo names the source when a version has several, unless it is a folder.
             let package = match named.as_slice() {
-                [(package, _)] => package,
-                several => match several.iter().find(|(_, source)| source.is_none()) {
-                    Some((package, _)) if version.is_some() => package,
+                [package] => package,
+                several => match several.iter().find(|p| p.source.is_none()) {
+                    Some(package) if version.is_some() => package,
                     _ => continue,
                 },
             };
@@ -219,7 +225,10 @@ pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
                 field(p, "version", "Bad version")?,
                 name.into(),
             );
-            locked.entry(key).or_default().insert(package.clone());
+            locked
+                .entry(key)
+                .or_default()
+                .insert(Locked::clone(package));
         }
     }
     Ok(locked)
@@ -434,7 +443,7 @@ impl Workspace {
                     let key = (p.name.clone(), p.version.clone(), d.name.clone());
                     if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
                         // The lockfile lists a member's versions, not the entries that use them.
-                        let listed = found.iter().filter(|p| p.registry);
+                        let listed = found.iter().filter(|p| p.registry());
                         let listed: BTreeSet<_> = listed.map(|p| p.version.clone()).collect();
                         let fits = |v: &&String| {
                             semver::Version::parse(v).is_ok_and(|v| admits(&d.req, &v))
@@ -454,6 +463,7 @@ impl Workspace {
                     version: versions.into_iter().collect::<Vec<_>>().join(", "),
                     shared: spec.is_some_and(inherits),
                     registry,
+                    source: d.source.clone(),
                     git: git(&d.source),
                     features: d.features.clone(),
                     defaults: d.uses_default_features,
