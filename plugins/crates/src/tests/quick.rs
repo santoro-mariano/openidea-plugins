@@ -652,6 +652,39 @@ fn a_git_entry_of_the_same_name_is_not_named() {
     assert_eq!(plan["quick"], true);
 }
 
+/// Members `a` and `b` with these dependencies, and no dependency graph.
+fn members(h: &MockHost, a: Value, b: Value) {
+    let package = |name: &str, dependencies: Value| json!({"id":name,"name":name,"version":"0.1.0","manifest_path":format!("/project/{name}/Cargo.toml"),"dependencies":dependencies});
+    let packages = [package("a", a), package("b", b)];
+    process(
+        h,
+        json!({"workspace_root":"/project","workspace_members":["a","b"],"packages":packages,"resolve":null}),
+        false,
+    );
+}
+/// An entry of `sample` in `[dependencies]`, under another key when one is given.
+fn entry(rename: Option<&str>, req: &str, source: &str) -> Value {
+    json!({"name":"sample","rename":rename,"source":source,"req":req,"features":[],"optional":false,"uses_default_features":true})
+}
+
+#[test]
+fn a_git_entry_gets_no_version_from_crates_io_packages() {
+    let h = World::default().build();
+    let git = "git+https://example.org/sample";
+    let a = [entry(None, "^1", REG), entry(Some("fork"), "*", git)];
+    members(&h, json!(a), json!([]));
+    h.add_file(
+        LOCK,
+        &format!(
+            "[[package]]\nname='sample'\nversion='1.0.0'\nsource='{REG}'\n[[package]]\nname='sample'\nversion='1.1.0'\nsource='{git}#0123'\n[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['sample 1.0.0', 'sample 1.1.0']\n"
+        ),
+    );
+    let reply = call(&h, &mut Panel::default(), json!({"op":"workspace"})).unwrap();
+    let deps = reply["deps"].as_array().unwrap().iter();
+    let versions: Vec<_> = deps.map(|d| (&d["key"], &d["version"])).collect();
+    assert_eq!(json!(versions), json!([["sample", "1.0.0"], ["fork", ""]]));
+}
+
 /// A patch replaces the crates.io package, and Cargo.lock names its own source.
 #[test]
 fn an_install_can_come_from_a_patch() {

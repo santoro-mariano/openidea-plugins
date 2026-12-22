@@ -1906,6 +1906,21 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_entry_beside_the_selected_one_is_not_selected() {
+        let mut info = workspace(&[("a", "^1", "1.0.0"), ("b", "=1.0.0", "1.0.0")]);
+        info.deps[1].member = "a".into();
+        info.deps[1].key = "old".into();
+        let change = Change::Installs {
+            version: "1.1.0".into(),
+            entries: vec![Entry::own(&info.deps[0])],
+            gains: vec![],
+        };
+        let others = affected(&info, "sample", &change).unwrap();
+        let others: Vec<_> = others.iter().map(|(d, fate)| (&*d.key, fate)).collect();
+        assert_eq!(others, [("old", &Fate::Blocks { on_line: true })]);
+    }
+
+    #[test]
     fn a_version_of_another_section_is_not_enough() {
         let lock = locked_versions(
             &["1.1.0", "2.0.0"]
