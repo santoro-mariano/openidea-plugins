@@ -3,8 +3,8 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
-    Declaration, Dependency, LOCK, ROOT, admits, disk_text, inherits, locked, parse, same_line,
-    section,
+    Declaration, Dependency, LOCK, ROOT, admits, admitted, disk_text, inherits, locked, parse,
+    same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -23,8 +23,6 @@ pub struct Plan {
     requirements: bool,
     /// Crate and version to lock once the commands have resolved the change.
     precise: Option<(String, semver::Version)>,
-    /// Versions on other lines that the chosen entries leave, moved after `precise`.
-    leaves: Vec<semver::Version>,
     /// The crate a change of one crate is about.
     name: String,
     /// What the change does to that crate. Without it the review opens.
@@ -59,7 +57,7 @@ enum Change {
     CargoPicks,
 }
 impl Change {
-    /// The version the rest of the workspace is compared with.
+    /// The version the change is about.
     fn version(&self) -> Option<&str> {
         match self {
             Self::Installs { version, .. }
@@ -85,6 +83,45 @@ impl Change {
             Self::CargoPicks => false,
         }
     }
+    /// Whether the change is about this entry. An update of a declaration is
+    /// about every entry that inherits it.
+    fn selects(&self, d: &Dependency) -> bool {
+        match self {
+            Self::Installs { entries, .. } | Self::Stays { entries } => {
+                entries.iter().any(|e| e.holds(d))
+            }
+            Self::Expects { .. } | Self::Declares { .. } | Self::CargoPicks => false,
+        }
+    }
+    /// The version the entries nobody selected are compared with.
+    fn target(&self) -> Option<semver::Version> {
+        match self {
+            Self::Installs { version, .. } | Self::Expects { version, .. } => {
+                semver::Version::parse(version).ok()
+            }
+            Self::Declares { .. } | Self::Stays { .. } | Self::CargoPicks => None,
+        }
+    }
+    /// The installed versions on other lines that selected entries leave while
+    /// they keep their requirement, so that Cargo has to be told to move them.
+    fn versions_left(&self) -> BTreeSet<semver::Version> {
+        let Some(new) = self.target() else {
+            return BTreeSet::new();
+        };
+        let entries = match self {
+            Self::Installs { entries, .. } => entries.as_slice(),
+            Self::Expects { .. }
+            | Self::Declares { .. }
+            | Self::Stays { .. }
+            | Self::CargoPicks => &[],
+        };
+        entries
+            .iter()
+            .filter(|e| e.rewritten.is_none())
+            .flat_map(|e| admitted(&e.requirement, &e.installed))
+            .filter(|v| !same_line(v, &new))
+            .collect()
+    }
     fn gains(&self) -> &[String] {
         match self {
             Self::Installs { gains, .. } | Self::Expects { gains, .. } => gains,
@@ -102,12 +139,7 @@ struct Add {
 impl Add {
     /// Writes the requested version and choices to an own entry, or adds one.
     fn choices(info: &Workspace, r: &Request, member: &str, d: Option<&Dependency>) -> Self {
-        let pin = match d {
-            _ if r.action == "add" => "=",
-            Some(d) => operator(&d.req),
-            None => "",
-        };
-        let requirement = format!("{pin}{}", r.version);
+        let requirement = r.requirement(d);
         let mut cmd = words(&["add"]);
         cmd.push(if r.version.is_empty() {
             r.name.clone()
@@ -155,26 +187,27 @@ impl Add {
         }
     }
 }
-/// A dependency entry the change writes or moves.
+/// A dependency entry the user selected.
 struct Entry {
     /// The member that holds it, or `None` for the workspace declaration.
     member: Option<String>,
+    kind: String,
+    key: String,
     requirement: String,
     installed: String,
-    /// The user chose it. Another one has to change too, or may block the change.
-    asked: bool,
     /// How many members inherit it, for the workspace declaration.
     inheritors: usize,
-    /// The requirement written instead, when the old one excludes the version.
+    /// The requirement written instead.
     rewritten: Option<String>,
 }
 impl Entry {
     fn own(d: &Dependency) -> Self {
         Self {
             member: Some(d.member.clone()),
+            kind: d.kind.clone(),
+            key: d.key.clone(),
             requirement: d.req.clone(),
             installed: d.version.clone(),
-            asked: true,
             inheritors: 0,
             rewritten: None,
         }
@@ -182,17 +215,108 @@ impl Entry {
     fn workspace(d: &Declaration) -> Self {
         Self {
             member: None,
+            kind: "normal".into(),
+            key: d.key.clone(),
             requirement: d.req.clone(),
             installed: d.version.clone(),
-            asked: true,
             inheritors: d.inheritors.len(),
             rewritten: None,
+        }
+    }
+    fn holds(&self, d: &Dependency) -> bool {
+        match &self.member {
+            Some(member) => d.member == *member && d.kind == self.kind && d.key == self.key,
+            None => d.shared && d.key == self.key,
         }
     }
     /// A `=` or `~` that several members share and this change replaces.
     fn shared_pin(&self) -> bool {
         self.rewritten.is_some() && self.inheritors > 1 && !operator(&self.requirement).is_empty()
     }
+}
+
+/// What a change means for an entry that nobody selected.
+#[derive(Debug, PartialEq)]
+enum Fate {
+    Moves,
+    /// Cargo can also give it another version that its requirement admits.
+    MayMove,
+    /// Its requirement excludes the new version. `on_line`: it uses a version on
+    /// the new one's compatibility line, where Cargo keeps only one.
+    Blocks {
+        on_line: bool,
+    },
+    /// It blocked the new version, so the change writes this requirement to it.
+    Updates(String),
+    /// Nothing says which version it uses.
+    Unclear,
+}
+impl Fate {
+    fn needs_review(&self) -> bool {
+        match self {
+            Self::Moves | Self::MayMove => false,
+            Self::Blocks { .. } | Self::Updates(_) | Self::Unclear => true,
+        }
+    }
+}
+type Others<'a> = Vec<(&'a Dependency, Fate)>;
+
+/// The crates.io entries of the crate that nobody selected, in every member and
+/// section, with what the change means for each. Leaves out those it does not touch.
+fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Others<'a>> {
+    let Some(new) = change.target() else {
+        return Ok(vec![]);
+    };
+    let left = change.versions_left();
+    let reached = |v: &semver::Version| same_line(v, &new) || left.contains(v);
+    let locked = match info.files.get(LOCK) {
+        Some(lock) => locked(lock, name)?,
+        None => vec![],
+    };
+    let mut others = vec![];
+    for d in &info.deps {
+        if d.name != name || !d.registry || change.selects(d) {
+            continue;
+        }
+        let versions = admitted(&d.req, &d.version);
+        let mut old = versions
+            .iter()
+            .filter(|v| reached(v) && v.cmp_precedence(&new) != Ordering::Equal)
+            .peekable();
+        let fate = if versions.is_empty() {
+            Fate::Unclear
+        } else if old.peek().is_none() {
+            continue;
+        } else if !admits(&d.req, &new) {
+            Fate::Blocks {
+                on_line: old.any(|v| same_line(v, &new)),
+            }
+        } else if matches!(change, Change::Expects { .. })
+            || locked.iter().any(|v| !reached(v) && admits(&d.req, v))
+        {
+            Fate::MayMove
+        } else {
+            Fate::Moves
+        };
+        others.push((d, fate));
+    }
+    Ok(others)
+}
+
+/// Gives the new version to each member's own entry that blocks it on the new
+/// version's line. The others stay: another file has to change, or the new
+/// requirement could take the entry to another major version.
+fn take_along(info: &Workspace, version: &str, others: &mut Others) -> Vec<Add> {
+    let mut adds = vec![];
+    for (d, fate) in others {
+        let own = !d.shared && d.target.is_none() && d.key == d.name;
+        if own && *fate == (Fate::Blocks { on_line: true }) {
+            let requirement = format!("{}{version}", operator(&d.req));
+            adds.push(Add::requirement(info, d, &requirement));
+            *fate = Fate::Updates(requirement);
+        }
+    }
+    adds
 }
 
 /// A member change that only the workspace declaration can make.
@@ -218,12 +342,17 @@ struct Request {
     specs: Vec<String>,
 }
 #[derive(Default)]
-struct Review {
+struct Review<'a> {
     title: String,
     summary: String,
     inheritors: BTreeSet<String>,
-    /// Members the summary names as moving, so it does not repeat them.
-    named: BTreeSet<String>,
+    /// The summary lists the members that inherit the declaration. The footer
+    /// has no such list, so it names them too.
+    names_inheritors: bool,
+    /// The change puts the crate into members, rather than update it there.
+    installs: bool,
+    /// What the change means for the entries nobody selected.
+    others: Others<'a>,
     confirmation: Option<&'static str>,
 }
 
@@ -271,11 +400,8 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         "membership" => plan.membership(&info, &req, &mut review)?,
         _ => plan.dependency(&info, &req, &mut review)?,
     }
-    let moves = plan.judge(&info, &review.named)?;
-    if !moves.is_empty() {
-        let space = if review.summary.is_empty() { "" } else { ". " };
-        review.summary = review.summary.trim_end_matches('.').to_owned() + space + &moves;
-    }
+    plan.judge(&info, &review.others)?;
+    plan.describe(&info, &mut review)?;
     let mut output = vec![];
     if !plan.edits.is_empty() {
         output.push(diff(&info.files, &plan.edits));
@@ -297,7 +423,7 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
     }
     if let Some((name, version)) = &plan.precise {
         output.push(format!("$ cargo update -p {name} --precise {version}"));
-        for old in &plan.leaves {
+        for old in plan.change.iter().flat_map(Change::versions_left) {
             output.push(format!(
                 "$ cargo update -p {name}@{old} --precise {version}"
             ));
@@ -453,7 +579,24 @@ impl Plan {
         Ok(())
     }
 
-    fn dependency(&mut self, info: &Workspace, r: &Request, review: &mut Review) -> Outcome<()> {
+    /// Records what the change does, and finds what that means for the rest.
+    fn record<'a>(
+        &mut self,
+        info: &'a Workspace,
+        change: Change,
+        review: &mut Review<'a>,
+    ) -> Outcome<()> {
+        review.others = affected(info, &self.name, &change)?;
+        self.change = Some(change);
+        Ok(())
+    }
+
+    fn dependency<'a>(
+        &mut self,
+        info: &'a Workspace,
+        r: &Request,
+        review: &mut Review<'a>,
+    ) -> Outcome<()> {
         let name = identifier(&r.name)?;
         let version = &r.version;
         let action = r.action.as_str();
@@ -481,6 +624,7 @@ impl Plan {
             }
         });
         self.name = name.into();
+        review.installs = action == "add";
         let verb = match action {
             "update" | "upgrade" => "Update",
             "add" if version.is_empty() => "Configure",
@@ -502,9 +646,8 @@ impl Plan {
                     self.add_root(info, name, r.fields(false))?;
                     review.summary =
                         "Declare at the workspace root only. No members will opt in.".into();
-                    self.change = Some(Change::Declares {
-                        version: version.clone(),
-                    });
+                    let version = version.clone();
+                    self.record(info, Change::Declares { version }, review)?;
                 }
                 ("update", Some(d), false)
                     if d.registry
@@ -522,15 +665,17 @@ impl Plan {
                         ),
                         None => format!("Update {lock}"),
                     };
-                    review.named.clone_from(&d.inheritors);
-                    self.change = Some(Change::Installs {
+                    review.names_inheritors = true;
+                    let entry = Entry {
+                        rewritten,
+                        ..Entry::workspace(d)
+                    };
+                    let change = Change::Installs {
                         version: version.clone(),
-                        entries: vec![Entry {
-                            rewritten,
-                            ..Entry::workspace(d)
-                        }],
+                        entries: vec![entry],
                         gains: vec![],
-                    });
+                    };
+                    self.record(info, change, review)?;
                 }
                 ("update", Some(d), false) if d.version.contains(',') => {
                     return Err(format!(
@@ -597,6 +742,8 @@ impl Plan {
                     review
                         .summary
                         .push_str(&format!(". Using existing workspace requirement {}", d.req));
+                    // The declaration decides the version, not the request.
+                    review.title = format!("{verb} {name}");
                     change = if semver::Version::parse(&d.version).is_ok() {
                         Change::Expects {
                             version: d.version.clone(),
@@ -618,8 +765,7 @@ impl Plan {
                     Ok(true)
                 })?;
             }
-            self.change = Some(change);
-            return Ok(());
+            return self.record(info, change, review);
         }
         if action == "remove" {
             return self.remove_members(info, r, &refs, review);
@@ -663,91 +809,149 @@ impl Plan {
     fn skips_review(&self) -> bool {
         self.quick && matches!(Cooldown::read(), Ok(None))
     }
-    /// Judges a change by what its builder recorded, the lockfile and the
-    /// workspace, never by the request: it is quick only when nothing goes back,
-    /// leaves its compatibility line, reaches a member that was not asked for or
-    /// replaces a pin that several members share.
-    /// Returns who else moves, without the members in `named`.
-    fn judge(&mut self, info: &Workspace, named: &BTreeSet<String>) -> Outcome<String> {
+    /// Judges a change by what its builder recorded, what that means for the
+    /// entries nobody selected and the lockfile, never by the request. It is
+    /// quick only when nothing goes back or leaves its compatibility line, no
+    /// entry nobody selected has to change, blocks or has an unknown version, a
+    /// new install moves no other member, and no pin that several members share
+    /// is replaced. A compatible update may move entries nobody selected.
+    fn judge(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
         let Some(change) = &self.change else {
-            return Ok(String::new());
+            return Ok(());
         };
-        let name = self.name.as_str();
         let (entries, gains) = (change.entries(), change.gains());
         let complete = change.is_complete(self);
         let Some(version) = change.version() else {
             self.quick = complete && entries.iter().all(|e| plain(&e.requirement));
-            return Ok(String::new());
+            return Ok(());
         };
         let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
-            return Ok(String::new());
+            return Ok(());
         };
-        let held: Vec<_> = locked(lock, name, &new)?
-            .into_iter()
-            .filter_map(|v| Some((semver::Version::parse(&v).ok()?, v)))
-            .collect();
         let not_newer = |v: &semver::Version| v.cmp_precedence(&new) != Ordering::Greater;
-        let old: Vec<_> = held
-            .iter()
-            .filter(|(v, _)| v.cmp_precedence(&new) != Ordering::Equal)
-            .map(|(_, text)| text.as_str())
-            .collect();
+        let mut held = locked(lock, &self.name)?;
+        held.retain(|v| same_line(v, &new));
         self.quick = complete
+            && !others.iter().any(|(_, fate)| fate.needs_review())
             && new.pre.is_empty()
             && entries.iter().all(|e| {
-                e.asked
-                    && !e.shared_pin()
+                !e.shared_pin()
                     && plain(&e.requirement)
                     && semver::Version::parse(&e.installed)
                         .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
             })
-            && held.iter().all(|(v, _)| not_newer(v))
-            && (gains.is_empty() || old.is_empty());
-        // Declaring at the root alone resolves nothing, so it moves nobody.
-        let resolves = !(entries.is_empty() && gains.is_empty());
-        if !resolves {
-            return Ok(String::new());
-        }
-        let asked = |member: &String| {
-            gains.contains(member) || entries.iter().any(|e| e.member.as_ref() == Some(member))
+            && held.iter().all(not_newer)
+            && (gains.is_empty()
+                || held
+                    .iter()
+                    .all(|v| v.cmp_precedence(&new) == Ordering::Equal));
+        Ok(())
+    }
+    /// Says what the change means for the entries nobody selected: all of it in
+    /// the summary, and who moves for the footer.
+    fn describe(&mut self, info: &Workspace, review: &mut Review) -> Outcome<()> {
+        let Some(change) = &self.change else {
+            return Ok(());
         };
-        let mut others = BTreeSet::new();
-        let mut unclear = String::new();
-        for d in &info.deps {
-            if d.name != name || !d.registry || asked(&d.member) {
-                continue;
+        let name = &self.name;
+        let what = if review.installs { "install" } else { "update" };
+        let selected: BTreeSet<_> = info
+            .deps
+            .iter()
+            .filter(|d| d.name == *name && change.selects(d))
+            .map(|d| &d.member)
+            .chain(change.gains())
+            .collect();
+        let (mut updates, mut blocks, mut unclear) = (vec![], vec![], vec![]);
+        let (mut moves, mut may_move) = (BTreeSet::new(), BTreeSet::new());
+        for (d, fate) in &review.others {
+            let (member, req, section) = (&d.member, &d.req, section(&d.kind)?);
+            let entry = format!("{name} in {member} ({section})");
+            // The change is about this member already, in another section.
+            let label = if selected.contains(member) {
+                format!("{member} ({section})")
+            } else {
+                member.clone()
+            };
+            match fate {
+                Fate::Moves => {
+                    moves.insert(label);
+                }
+                Fate::MayMove => {
+                    may_move.insert(label);
+                }
+                Fate::Updates(new) => {
+                    updates.push(format!("Also updates {entry} from {req} to {new}."));
+                }
+                Fate::Blocks { .. } => {
+                    let file = if d.shared {
+                        "the root Cargo.toml"
+                    } else {
+                        &info.members[member]
+                    };
+                    blocks.push(format!(
+                        "{entry} requires {req} and stays as it is. If Cargo refuses this {what}, change it in {file}."
+                    ));
+                }
+                Fate::Unclear => unclear.push(format!(
+                    "{entry} requires {req}, but its installed version is not known. Cargo may change it too."
+                )),
             }
-            let mut versions = d
-                .version
-                .split(", ")
-                .filter(|v| admits(&d.req, v))
-                .peekable();
-            if versions.peek().is_none() {
-                self.quick = false;
-                unclear.push_str(&format!(
-                    "{name} in {} ({}) requires {}, but its installed version is not known. Cargo may change it too. ",
-                    d.member,
-                    section(&d.kind)?,
-                    d.req
+        }
+        let new = change.target();
+        let moved = |members: &BTreeSet<String>| {
+            let members: Vec<_> = members.iter().map(String::as_str).collect();
+            let new = new.as_ref().filter(|_| !members.is_empty())?;
+            Some(format!(
+                "Also moves {name} to {new} in {}.",
+                members.join(", ")
+            ))
+        };
+        let mut rest = vec![];
+        if !may_move.is_empty() {
+            let members: Vec<_> = may_move.into_iter().collect();
+            rest.push(format!(
+                "Cargo may also move {name} in {}.",
+                members.join(", ")
+            ));
+        }
+        if let (Change::Installs { .. }, Some(new), Some(lock)) =
+            (change, &new, info.files.get(LOCK))
+        {
+            let left = change.versions_left();
+            let mut old = locked(lock, name)?;
+            old.retain(|v| {
+                left.contains(v) || same_line(v, new) && v.cmp_precedence(new) != Ordering::Equal
+            });
+            if info.used_by_dependencies(name, &old) {
+                rest.push(format!(
+                    "Dependencies of dependencies move to {name} {new} too."
                 ));
-            } else if versions.any(|v| old.contains(&v)) {
-                others.insert(d.member.as_str());
             }
         }
-        let sentence = |members: &BTreeSet<&str>| {
-            if members.is_empty() {
-                return String::new();
-            }
-            let members: Vec<_> = members.iter().copied().collect();
-            format!("Also moves {name} to {new} in {}.", members.join(", "))
-        };
-        if others.is_empty() && info.used_by_dependencies(name, &old) {
-            self.moves = format!("Dependencies of dependencies move to {name} {new} too.");
-            return Ok(unclear + &self.moves);
+        let texts: Vec<_> = [updates, blocks, unclear]
+            .into_iter()
+            .flatten()
+            .chain(moved(&moves))
+            .chain(rest.iter().cloned())
+            .collect();
+        if !texts.is_empty() {
+            let space = if review.summary.is_empty() { "" } else { ". " };
+            review.summary =
+                review.summary.trim_end_matches('.').to_owned() + space + &texts.join(" ");
         }
-        self.moves = sentence(&others);
-        others.retain(|member| !named.contains(*member));
-        Ok((unclear + &sentence(&others)).trim_end().to_owned())
+        if review.names_inheritors {
+            let inheriting = info.deps.iter().filter(|d| {
+                d.name == *name
+                    && change.selects(d)
+                    && !d.version.is_empty()
+                    && change.version().is_some_and(|new| d.version != new)
+            });
+            moves.extend(inheriting.map(|d| d.member.clone()));
+        }
+        let moves: Vec<_> = moved(&moves).into_iter().chain(rest).collect();
+        self.moves = moves.join(" ");
+        Ok(())
     }
     /// Moves the workspace's version and returns the requirement it had to write.
     fn shared_update(
@@ -768,12 +972,12 @@ impl Plan {
     /// Changes the chosen entries together, whatever their order. `cargo add`
     /// gives an own entry its requirement and choices. An inherited one keeps
     /// `workspace = true`: the member gets its choices, the lockfile its version.
-    fn member_change(
+    fn member_change<'a>(
         &mut self,
-        info: &Workspace,
+        info: &'a Workspace,
         r: &Request,
         refs: &[&Dependency],
-        review: &mut Review,
+        review: &mut Review<'a>,
     ) -> Outcome<()> {
         let version = r.version.as_str();
         let installs = r.action == "add";
@@ -794,14 +998,16 @@ impl Plan {
             let mut known = false;
             for dep in refs.iter().filter(chosen).filter(|d| d.member == *member) {
                 known = true;
-                entries.push(Entry::own(dep));
                 if !dep.registry {
                     return Err(REPLACE.into());
                 }
+                let mut entry = Entry::own(dep);
                 if dep.shared {
                     self.choose_features(info, r, dep)?;
                 } else if dep.target.is_none() && dep.key == dep.name {
                     adds.push(Add::choices(info, r, member, Some(dep)));
+                    entry.rewritten = (!version.is_empty()).then(|| r.requirement(Some(dep)));
+                    entries.push(entry);
                     continue;
                 } else if version.is_empty()
                     || !r.features.is_empty()
@@ -811,6 +1017,7 @@ impl Plan {
                     let edit = dep.target.is_some();
                     return Err(if edit { TARGET } else { REPLACE }.into());
                 }
+                entries.push(entry);
                 installed.insert(dep.version.as_str());
             }
             if !known {
@@ -821,10 +1028,7 @@ impl Plan {
                 adds.push(Add::choices(info, r, member, None));
             }
         }
-        if !version.is_empty() && !installs {
-            adds.extend(blocking(info, r, refs, &mut entries, review)?);
-        }
-        self.change = Some(if !version.is_empty() {
+        let change = if !version.is_empty() {
             Change::Installs {
                 version: version.into(),
                 entries,
@@ -834,21 +1038,16 @@ impl Plan {
             Change::Stays { entries }
         } else {
             Change::CargoPicks
-        });
+        };
+        self.record(info, change, review)?;
         if version.is_empty() || installs {
             self.add_all(adds);
             return Ok(());
         }
+        adds.extend(take_along(info, version, &mut review.others));
         if !adds.is_empty() {
             self.add_all(adds);
             self.requirements = true;
-            // Cargo keeps an inherited entry on another line that its requirement admits.
-            let new = semver::Version::parse(version).map_err(|_| "Invalid version")?;
-            self.leaves = installed
-                .into_iter()
-                .filter_map(|v| semver::Version::parse(v).ok())
-                .filter(|v| !same_line(v, &new))
-                .collect();
             return self.lock_later(&r.name, version);
         }
         for from in installed {
@@ -990,21 +1189,21 @@ impl Plan {
             }
             if let Some((name, version)) = &self.precise {
                 let lock = disk_text(project, LOCK)?;
-                let from = locked(&lock, name, version)?
+                let from = locked(&lock, name)?
                     .into_iter()
-                    .next()
+                    .find(|v| same_line(v, version))
                     .ok_or_else(|| {
                         format!("Cargo locked no {name} version compatible with {version}.")
                     })?;
-                let version = version.to_string();
-                if from != version {
-                    let cmd = precise(&format!("{name}@{from}"), &version);
+                let chosen = version.to_string();
+                if from != *version {
+                    let cmd = precise(&format!("{name}@{from}"), &chosen);
                     output.push_str(&run(project, &cmd, task)?);
                 }
-                for old in &self.leaves {
+                for old in self.change.iter().flat_map(Change::versions_left) {
                     let lock = disk_text(project, LOCK)?;
-                    if locked(&lock, name, old)?.contains(&old.to_string()) {
-                        let cmd = precise(&format!("{name}@{old}"), &version);
+                    if locked(&lock, name)?.contains(&old) {
+                        let cmd = precise(&format!("{name}@{old}"), &chosen);
                         output.push_str(&run(project, &cmd, task)?);
                     }
                 }
@@ -1153,59 +1352,6 @@ fn plain(requirement: &str) -> bool {
     semver::VersionReq::parse(requirement).is_ok_and(
         |r| matches!(r.comparators.as_slice(), [c] if matches!(c.op, Exact | Caret | Tilde)),
     )
-}
-
-/// The entries nobody chose that keep the crate from reaching the new version:
-/// Cargo has one version per compatibility line, and their requirement excludes
-/// it. A plain one changes too, the others stay, and the review names them all.
-fn blocking(
-    info: &Workspace,
-    r: &Request,
-    refs: &[&Dependency],
-    entries: &mut Vec<Entry>,
-    review: &mut Review,
-) -> Outcome<Vec<Add>> {
-    let new = semver::Version::parse(&r.version).map_err(|_| "Invalid version")?;
-    let mut adds = vec![];
-    let mut notes = vec![];
-    for dep in refs {
-        let chosen = r.members.contains(&dep.member) && dep.kind == r.kind;
-        let on_line = dep
-            .version
-            .split(", ")
-            .filter(|v| admits(&dep.req, v))
-            .any(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, &new)));
-        if chosen || !dep.registry || !on_line {
-            continue;
-        }
-        let Some(requirement) = new_requirement(&dep.req, &r.version)? else {
-            continue;
-        };
-        let (name, member, section) = (&dep.name, &dep.member, section(&dep.kind)?);
-        if dep.shared || dep.target.is_some() || dep.key != *name {
-            let file = if dep.shared {
-                "the root Cargo.toml"
-            } else {
-                &info.members[member]
-            };
-            notes.push(format!(
-                "{name} in {member} ({section}) requires {} and stays as it is. If Cargo refuses this update, change it in {file}.",
-                dep.req
-            ));
-        } else {
-            notes.push(format!(
-                "Also updates {name} in {member} ({section}) from {} to {requirement}.",
-                dep.req
-            ));
-            adds.push(Add::requirement(info, dep, &requirement));
-        }
-        entries.push(Entry {
-            asked: false,
-            ..Entry::own(dep)
-        });
-    }
-    review.summary = notes.join(" ");
-    Ok(adds)
 }
 
 /// `None` when `requirement` already admits `version`, else the one to write.
@@ -1359,6 +1505,15 @@ fn about(path: &str, reason: &str) -> String {
 }
 
 impl Request {
+    /// What an own entry gets: an install pins the version, an update keeps the pin.
+    fn requirement(&self, d: Option<&Dependency>) -> String {
+        let pin = match d {
+            _ if self.action == "add" => "=",
+            Some(d) => operator(&d.req),
+            None => "",
+        };
+        format!("{pin}{}", self.version)
+    }
     /// The choice of default features, when it differs from what the entry has.
     fn new_defaults(&self, d: &Dependency) -> Option<bool> {
         self.defaults.filter(|on| *on != d.defaults)
@@ -1448,23 +1603,29 @@ mod tests {
         assert_eq!(project.read_file(LOCK).unwrap(), "edited by hand\n");
     }
 
-    /// Judges a plan for `sample`, which `a` uses at 1.0.0.
-    fn quick(plan: Plan) -> bool {
+    /// A workspace whose members use `sample`: member, requirement and versions.
+    fn workspace(uses: &[(&str, &str, &str)]) -> Workspace {
         let h = MockHost::install().with_capabilities(&["project.read", "process:cargo"]);
         h.set_project_root(Some("/project"));
-        h.add_file(ROOT, "[workspace]\nmembers = ['a']\n");
-        h.add_file("a/Cargo.toml", "[dependencies]\nsample = '1'\n");
+        h.add_file(ROOT, "[workspace]\n");
         let source = "registry+https://github.com/rust-lang/crates.io-index";
-        h.add_file(
-            LOCK,
-            &format!(
-                "[[package]]\nname = 'a'\nversion = '0.1.0'\ndependencies = ['sample']\n[[package]]\nname = 'sample'\nversion = '1.0.0'\nsource = '{source}'\n"
-            ),
-        );
-        let metadata = json!({"workspace_root":"/project","workspace_members":["a"],"resolve":null,"packages":[
-            {"id":"a","name":"a","version":"0.1.0","manifest_path":"/project/a/Cargo.toml","dependencies":[
-                {"name":"sample","source":source,"req":"^1","features":[],"optional":false,"uses_default_features":true}]}]})
-        .to_string();
+        let versions: BTreeSet<_> = uses.iter().flat_map(|(.., v)| v.split(", ")).collect();
+        let packages = versions.iter().map(|v| {
+            format!("[[package]]\nname = 'sample'\nversion = '{v}'\nsource = '{source}'\n")
+        });
+        h.add_file(LOCK, &packages.collect::<String>());
+        let mut packages = vec![];
+        for (member, req, _) in uses {
+            h.add_file(
+                &format!("{member}/Cargo.toml"),
+                "[dependencies]\nsample = '1'\n",
+            );
+            packages.push(json!({"id":member,"name":member,"version":"0.1.0","manifest_path":format!("/project/{member}/Cargo.toml"),"dependencies":[
+                {"name":"sample","source":source,"req":req,"features":[],"optional":false,"uses_default_features":true}]}));
+        }
+        let members: Vec<_> = uses.iter().map(|(member, ..)| member).collect();
+        let metadata = json!({"workspace_root":"/project","workspace_members":members,"resolve":null,"packages":packages})
+            .to_string();
         h.on_process("cargo", move |_, _| {
             Ok(openidea_plugin::ProcessOutput {
                 status: Some(0),
@@ -1472,20 +1633,192 @@ mod tests {
                 stderr: String::new(),
             })
         });
-        let info = Workspace::load(&h.invocation().project().unwrap()).unwrap();
+        let mut info = Workspace::load(&h.invocation().project().unwrap()).unwrap();
+        for (member, _, version) in uses {
+            let d = info.deps.iter_mut().find(|d| d.member == *member).unwrap();
+            d.version = version.to_string();
+        }
+        info
+    }
+    /// Judges a plan for `sample`, which `a` uses at 1.0.0.
+    fn quick(plan: Plan) -> bool {
+        let info = workspace(&[("a", "^1", "1.0.0")]);
         let mut plan = Plan {
             name: "sample".into(),
             ..plan
         };
-        plan.judge(&info, &BTreeSet::new()).unwrap();
+        plan.judge(&info, &vec![]).unwrap();
         plan.quick
+    }
+    /// What a change of `a` to `version` means for the other members.
+    fn fates(
+        version: &str,
+        rewritten: Option<&str>,
+        uses: &[(&str, &str, &str)],
+    ) -> Vec<(String, Fate)> {
+        let info = workspace(uses);
+        let change = Change::Installs {
+            version: version.into(),
+            entries: vec![Entry {
+                rewritten: rewritten.map(Into::into),
+                ..Entry::own(&info.deps[0])
+            }],
+            gains: vec![],
+        };
+        let others = affected(&info, "sample", &change).unwrap();
+        let named = others.into_iter().map(|(d, fate)| (d.member.clone(), fate));
+        named.collect()
+    }
+
+    #[test]
+    fn a_change_sorts_the_entries_nobody_selected() {
+        let range = ">=1.0, <3";
+        let elsewhere = Fate::Blocks { on_line: false };
+        for (case, version, rewritten, uses, expected) in [
+            (
+                "moves",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "^1", "1.0.0")][..],
+                Some(("b", Fate::Moves)),
+            ),
+            (
+                "already there",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "=1.1.0", "1.1.0")],
+                None,
+            ),
+            (
+                "blocks on the new line",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "=1.0.0", "1.0.0")],
+                Some(("b", Fate::Blocks { on_line: true })),
+            ),
+            (
+                "blocks on the version left",
+                "1.1.0",
+                None,
+                &[("a", range, "2.1.0"), ("b", "^2", "2.1.0")],
+                Some(("b", elsewhere)),
+            ),
+            (
+                "beside one that is there already",
+                "2.1.0",
+                None,
+                &[
+                    ("a", range, "1.2.0"),
+                    ("b", "^1.0", "1.2.0"),
+                    ("c", "^2.0", "2.1.0"),
+                ],
+                Some(("b", Fate::Blocks { on_line: false })),
+            ),
+            (
+                "the reverse",
+                "1.2.0",
+                None,
+                &[
+                    ("a", range, "2.1.0"),
+                    ("b", "^1.0", "1.2.0"),
+                    ("c", "^2.0", "2.1.0"),
+                ],
+                Some(("c", Fate::Blocks { on_line: false })),
+            ),
+            (
+                "a new requirement leaves the old line alone",
+                "2.0.0",
+                Some("2.0.0"),
+                &[("a", "^1", "1.0.0"), ("b", ">=1", "1.0.0")],
+                None,
+            ),
+            (
+                "another version is there for it",
+                "2.0.0",
+                Some("2.0.0"),
+                &[
+                    ("a", "^2", "2.1.0"),
+                    ("b", range, "2.1.0"),
+                    ("c", "^1", "1.0.0"),
+                ],
+                Some(("b", Fate::MayMove)),
+            ),
+            (
+                "a listed version its requirement excludes",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "^2", "1.0.0, 2.1.0")],
+                None,
+            ),
+            (
+                "no version its requirement admits",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "^2", "1.0.0")],
+                Some(("b", Fate::Unclear)),
+            ),
+            (
+                "an unreadable requirement",
+                "1.1.0",
+                None,
+                &[("a", "^1", "1.0.0"), ("b", "one", "1.0.0")],
+                Some(("b", Fate::Unclear)),
+            ),
+        ] {
+            let expected: Vec<_> = expected
+                .into_iter()
+                .map(|(member, fate)| (member.to_owned(), fate))
+                .collect();
+            assert_eq!(fates(version, rewritten, uses), expected, "{case}");
+        }
+    }
+
+    #[test]
+    fn an_inherited_install_promises_no_move() {
+        let info = workspace(&[("a", "^1", "1.0.0")]);
+        let change = Change::Expects {
+            version: "1.1.0".into(),
+            declaration: Entry {
+                member: None,
+                ..entry()
+            },
+            gains: vec!["b".into()],
+        };
+        let others = affected(&info, "sample", &change).unwrap();
+        assert_eq!(others[0].1, Fate::MayMove);
+    }
+
+    #[test]
+    fn an_entry_in_the_way_opens_the_review() {
+        let info = workspace(&[("a", "^1", "1.0.0"), ("b", "^1", "1.0.0")]);
+        for (fate, expected) in [
+            (Fate::Moves, true),
+            (Fate::MayMove, true),
+            (Fate::Blocks { on_line: true }, false),
+            (Fate::Blocks { on_line: false }, false),
+            (Fate::Updates("=1.1.0".into()), false),
+            (Fate::Unclear, false),
+        ] {
+            let mut plan = Plan {
+                name: "sample".into(),
+                ..records(Change::Installs {
+                    version: "1.1.0".into(),
+                    entries: vec![entry()],
+                    gains: vec![],
+                })
+            };
+            let case = format!("{fate:?}");
+            plan.judge(&info, &vec![(&info.deps[1], fate)]).unwrap();
+            assert_eq!(plan.quick, expected, "{case}");
+        }
     }
     fn entry() -> Entry {
         Entry {
             member: Some("a".into()),
+            kind: "normal".into(),
+            key: "sample".into(),
             requirement: "^1".into(),
             installed: "1.0.0".into(),
-            asked: true,
             inheritors: 0,
             rewritten: None,
         }

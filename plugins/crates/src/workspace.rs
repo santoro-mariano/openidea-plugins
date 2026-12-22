@@ -218,11 +218,18 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
 }
 
 /// Whether the requirement admits the version. An unreadable one admits none.
-pub fn admits(requirement: &str, version: &str) -> bool {
-    matches!(
-        (semver::VersionReq::parse(requirement), semver::Version::parse(version)),
-        (Ok(requirement), Ok(version)) if requirement.matches(&version)
-    )
+pub fn admits(requirement: &str, version: &semver::Version) -> bool {
+    semver::VersionReq::parse(requirement).is_ok_and(|r| r.matches(version))
+}
+
+/// The versions in a list joined with `, ` that the requirement admits. Without
+/// the dependency graph an entry's list may hold versions of the member's others.
+pub fn admitted(requirement: &str, versions: &str) -> Vec<semver::Version> {
+    versions
+        .split(", ")
+        .filter_map(|v| semver::Version::parse(v).ok())
+        .filter(|v| admits(requirement, v))
+        .collect()
 }
 
 /// Whether Cargo treats the two versions as compatible, so it keeps only one.
@@ -230,8 +237,8 @@ pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
     a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
 }
 
-/// The crates.io versions of `name` in the lockfile that are compatible with `version`.
-pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Vec<String>> {
+/// The crates.io versions of `name` in the lockfile.
+pub fn locked(text: &str, name: &str) -> Outcome<Vec<semver::Version>> {
     let doc = parse(text)?;
     let packages = doc.get("package").and_then(Item::as_array_of_tables);
     Ok(packages
@@ -242,8 +249,7 @@ pub fn locked(text: &str, name: &str, version: &semver::Version) -> Outcome<Vec<
                 && p.get("name").and_then(Item::as_str) == Some(name)
         })
         .filter_map(|p| p.get("version").and_then(Item::as_str))
-        .filter(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, version)))
-        .map(str::to_owned)
+        .filter_map(|v| semver::Version::parse(v).ok())
         .collect())
 }
 
@@ -315,11 +321,11 @@ impl Workspace {
     }
 
     /// Whether a crate outside the workspace depends on one of these versions.
-    pub fn used_by_dependencies(&self, name: &str, versions: &[&str]) -> bool {
+    pub fn used_by_dependencies(&self, name: &str, versions: &[semver::Version]) -> bool {
         self.transitive.iter().any(|d| {
             d["name"] == name
                 && d["registry"] == true
-                && versions.iter().any(|v| d["version"] == *v)
+                && versions.iter().any(|v| d["version"] == v.to_string())
         })
     }
 
@@ -403,7 +409,10 @@ impl Workspace {
                     let key = (p.name.clone(), p.version.clone(), d.name.clone());
                     if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
                         // The lockfile lists a member's versions, not the entries that use them.
-                        versions.extend(found.iter().filter(|v| admits(&d.req, v)).cloned());
+                        let fits = |v: &&String| {
+                            semver::Version::parse(v).is_ok_and(|v| admits(&d.req, &v))
+                        };
+                        versions.extend(found.iter().filter(fits).cloned());
                         if versions.is_empty() {
                             versions.clone_from(found);
                         }

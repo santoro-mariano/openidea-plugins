@@ -417,6 +417,15 @@ fn a_change_names_the_members_it_moves() {
             true,
             "Dependencies of dependencies move to sample 1.1.0 too.",
         ),
+        (
+            World {
+                deeper: &["1.0.0"],
+                ..both
+            },
+            change("upgrade", &["a"], "1.1.0"),
+            true,
+            "Also moves sample to 1.1.0 in b. Dependencies of dependencies move to sample 1.1.0 too.",
+        ),
         (older, change("upgrade", &["a"], "1.1.0"), true, ""),
     ] {
         let h = world.build();
@@ -467,6 +476,16 @@ fn a_workspace_update_says_what_it_writes() {
         // The footer of a one-click change has no other list.
         assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in a, b.");
     }
+    // A member that inherits it for a feature that is off has no version to move.
+    let h = World {
+        root: "1.0",
+        a: inherits,
+        b: Some((SHARED, &[])),
+        ..World::default()
+    }
+    .build();
+    let plan = preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap();
+    assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in a.");
 }
 
 /// `b` has a crate that Cargo.lock names no registry for, and there is no graph.
@@ -493,6 +512,80 @@ fn an_entry_of_unknown_version_opens_the_review() {
             assert_eq!(quick(&h, msg), known, "{version} {sample}");
         }
     }
+}
+
+/// The declaration decides the version, not the one the request names.
+#[test]
+fn an_inherited_install_states_no_version() {
+    for (installed, quick) in [(&["1.1.0"][..], true), (&[], false)] {
+        let h = World {
+            root: "1",
+            a: Some((SHARED, installed)),
+            ..World::default()
+        }
+        .build();
+        let plan = preview(&h, &mut Panel::default(), inherit("1.2.0")).unwrap();
+        assert_eq!(plan["title"], "Add sample");
+        assert_eq!(
+            plan["summary"],
+            "Inherit from workspace in b. Using existing workspace requirement 1"
+        );
+        assert_eq!(plan["moves"], "");
+        assert_eq!(plan["quick"], quick);
+    }
+}
+
+#[test]
+fn a_declaration_for_nobody_ignores_other_entries() {
+    let declare = json!({"action":"add","destination":"root","name":"sample","kind":"normal","members":[],"version":"1.2.0"});
+    for (case, b) in [
+        ("no other user", None),
+        ("another user", Some(("^1", &["1.1.0"][..]))),
+        ("an entry of unknown version", Some(("^3", &["1.1.0"][..]))),
+    ] {
+        let h = World {
+            b,
+            ..World::default()
+        }
+        .build();
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, declare.clone()).unwrap();
+        assert_eq!(plan["quick"], true, "{case}: {plan}");
+        assert_eq!(
+            plan["summary"],
+            "Declare at the workspace root only. No members will opt in."
+        );
+        assert_eq!(plan["moves"], "", "{case}");
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        assert!(reply["error"].is_null(), "{case}: {reply}");
+    }
+}
+
+#[test]
+fn a_git_entry_of_the_same_name_is_not_named() {
+    let h = World::default().build();
+    let spec = |source: &str| json!([{"name":"sample","source":source,"req":"^1","features":[],"optional":false,"uses_default_features":true}]);
+    let package = |name: &str, source: &str| json!({"id":name,"name":name,"version":"0.1.0","manifest_path":format!("/project/{name}/Cargo.toml"),"dependencies":spec(source)});
+    let git = "git+https://example.org/sample";
+    process(
+        &h,
+        json!({"workspace_root":"/project","workspace_members":["a","b"],"packages":[package("a", REG),package("b", git)],"resolve":null}),
+        false,
+    );
+    let mut lock = format!(
+        "[[package]]\nname='sample'\nversion='1.0.0'\nsource='{REG}'\n[[package]]\nname='sample'\nversion='1.0.0'\nsource='{git}'\n"
+    );
+    for (name, source) in [("a", REG), ("b", git)] {
+        lock.push_str(&format!(
+            "[[package]]\nname='{name}'\nversion='0.1.0'\ndependencies=['sample 1.0.0 ({source})']\n"
+        ));
+    }
+    h.add_file(LOCK, &lock);
+    let msg = change("upgrade", &["a"], "1.1.0");
+    let plan = preview(&h, &mut Panel::default(), msg).unwrap();
+    assert_eq!(plan["summary"], "");
+    assert_eq!(plan["moves"], "");
+    assert_eq!(plan["quick"], true);
 }
 
 #[test]

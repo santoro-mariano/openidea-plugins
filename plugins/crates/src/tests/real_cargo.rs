@@ -259,6 +259,14 @@ impl Fixture {
             Ok(real(&dir, args))
         });
     }
+    /// Runs Cargo in the project, as from a terminal.
+    fn cargo(&self, args: &[&str]) {
+        let args = words(args);
+        sync_out();
+        let out = real(&self.disk.dir, &args);
+        assert_eq!(out.status, Some(0), "{args:?} {}", out.stderr);
+        sync_in(&args);
+    }
     /// Adds text to a file by hand.
     fn append(&self, path: &str, text: &str) {
         let old = disk(&self.host, path);
@@ -1065,9 +1073,8 @@ fn real_cargo_restores_a_pin_nobody_selected() {
 }
 
 #[test]
-fn real_cargo_leaves_other_entries_out_of_the_review() {
-    let install = json!({"action":"add","destination":"member","name":"sample","members":["b"],"kind":"normal","version":"1.1.0"});
-    for (case, shared_req, a, b, msg) in [
+fn real_cargo_reviews_only_entries_that_stand_in_the_way() {
+    for (case, shared_req, a, b, msg, stays) in [
         // Another line is another copy of the crate.
         (
             "another line",
@@ -1075,14 +1082,23 @@ fn real_cargo_leaves_other_entries_out_of_the_review() {
             "sample = '1.0'\n",
             "sample = '=2.0.0'\n",
             member("upgrade", &["a"], "1.1.0"),
+            false,
         ),
-        ("a direct install", "sample = '1.0'\n", PIN, "", install),
+        (
+            "a direct install",
+            "sample = '1.0'\n",
+            PIN,
+            "",
+            member("add", &["b"], "1.1.0"),
+            true,
+        ),
         (
             "a workspace update",
             "sample = '=1.0.0'\n",
             INHERIT,
             PIN,
             shared("1.1.0"),
+            true,
         ),
     ] {
         let mut f = Setup {
@@ -1095,7 +1111,12 @@ fn real_cargo_leaves_other_entries_out_of_the_review() {
         let plan = preview(&f.host, &mut f.panel, msg).unwrap();
         let summary = plan["summary"].as_str().unwrap();
         assert!(!summary.contains("Also updates"), "{case}: {summary}");
-        assert!(!summary.contains("stays as it is"), "{case}: {summary}");
+        assert_eq!(
+            summary.contains("stays as it is"),
+            stays,
+            "{case}: {summary}"
+        );
+        assert_eq!(plan["quick"], !stays, "{case}");
     }
 }
 
@@ -1503,4 +1524,288 @@ fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
         assert_eq!(disk(&f.host, "b/Cargo.toml"), manifest, "{case}");
         assert_eq!(f.locked(), locked, "{case}");
     }
+}
+
+fn inherit(members: &[&str], version: &str) -> Value {
+    json!({"action":"add","destination":"workspace","name":"sample","members":members,"kind":"normal","version":version})
+}
+
+#[test]
+fn real_cargo_names_an_entry_that_blocks_and_leaves_it() {
+    let update = "Change the workspace requirement of sample from =1.0.0 to =1.1.0 and update Cargo.lock for a. ";
+    let target = "[target.'cfg(all())'.dependencies]\nsample = '=1.0.0'\n";
+    let renamed = "other = { package = 'sample', version = '=1.0.0' }\n";
+    let two_keys = "sample = '=1.0.0'\nother = { package = 'sample', version = '=1.0.0' }\n";
+    let add = || member("add", &["b"], "1.1.0");
+    // The file to change, and the last word of the sentence about it.
+    for (case, shared_req, a, b, msg, start, blocker, requirement, what, file) in [
+        (
+            "own",
+            PIN,
+            INHERIT,
+            PIN,
+            shared("1.1.0"),
+            update,
+            "b",
+            "=1.0.0",
+            "update",
+            "b/Cargo.toml",
+        ),
+        (
+            "a range",
+            PIN,
+            INHERIT,
+            "sample = '>=0.9, <1.1'\n",
+            shared("1.1.0"),
+            update,
+            "b",
+            ">=0.9, <1.1",
+            "update",
+            "b/Cargo.toml",
+        ),
+        (
+            "for one target",
+            PIN,
+            INHERIT,
+            target,
+            shared("1.1.0"),
+            update,
+            "b",
+            "=1.0.0",
+            "update",
+            "b/Cargo.toml",
+        ),
+        (
+            "renamed",
+            PIN,
+            INHERIT,
+            renamed,
+            shared("1.1.0"),
+            update,
+            "b",
+            "=1.0.0",
+            "update",
+            "b/Cargo.toml",
+        ),
+        (
+            "inherited under another key",
+            two_keys,
+            INHERIT,
+            "other.workspace = true\n",
+            shared("1.1.0"),
+            update,
+            "b",
+            "=1.0.0",
+            "update",
+            "the root Cargo.toml",
+        ),
+        (
+            "an install",
+            "",
+            PIN,
+            "",
+            add(),
+            "",
+            "a",
+            "=1.0.0",
+            "install",
+            "a/Cargo.toml",
+        ),
+        (
+            "an install beside a declaration",
+            "sample = '1.0'\n",
+            PIN,
+            "",
+            add(),
+            "Install directly in b. ",
+            "a",
+            "=1.0.0",
+            "install",
+            "a/Cargo.toml",
+        ),
+        (
+            "a new declaration",
+            "",
+            PIN,
+            "",
+            inherit(&["b"], "1.1.0"),
+            "Inherit from workspace in b. ",
+            "a",
+            "=1.0.0",
+            "install",
+            "a/Cargo.toml",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(
+            plan["summary"],
+            format!(
+                "{start}sample in {blocker} (dependencies) requires {requirement} and stays as it is. If Cargo refuses this {what}, change it in {file}."
+            ),
+            "{case}"
+        );
+        assert_eq!(plan["quick"], false, "{case}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(error(&result).contains("sample"), "{case}: {result}");
+        assert_eq!(f.files(), before, "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_lets_an_install_move_a_range_that_blocks_it() {
+    let range = "sample = '>=1.1, <3'\n";
+    let mut f = Setup {
+        a: range,
+        ..Setup::default()
+    }
+    .build();
+    f.cargo(&["update", "-p", "sample", "--precise", "1.1.0"]);
+    let msg = member("add", &["b"], "1.0.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false);
+    assert_eq!(
+        plan["summary"],
+        "sample in a (dependencies) requires >=1.1, <3 and stays as it is. If Cargo refuses this install, change it in a/Cargo.toml."
+    );
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert!(disk(&f.host, "a/Cargo.toml").ends_with(range));
+    assert_eq!(f.locked(), ["1.0.0", "2.1.0"]);
+}
+
+#[test]
+fn real_cargo_refuses_an_update_across_lines_that_another_entry_blocks() {
+    let range = "sample = '>=1.0, <3'\n";
+    let views = |version: &'static str| [shared(version), member("upgrade", &["a"], version)];
+    for (b, c, edge, version) in [
+        ("sample = '2'\n", "", "", "1.1.0"),
+        (
+            "sample = '1.0'\n",
+            "sample = '2.0'\n",
+            "sample 1.2.0",
+            "2.1.0",
+        ),
+        ("sample = '1.0'\n", "sample = '2.0'\n", "", "1.2.0"),
+    ] {
+        for msg in views(version) {
+            let mut f = Setup {
+                shared: range,
+                a: INHERIT,
+                b,
+                c,
+                lock: "1.2.0",
+                ..Setup::default()
+            }
+            .build();
+            if !edge.is_empty() {
+                // Cargo keeps a member on the version its lockfile names.
+                let lock = disk(&f.host, LOCK).replacen("sample 2.1.0", edge, 1);
+                f.host.add_file(LOCK, &lock);
+            }
+            let before = f.files();
+            let refused = preview(&f.host, &mut f.panel, msg).unwrap_err();
+            assert!(refused.contains("sample"), "{version}: {refused}");
+            assert_eq!(f.files(), before, "{version}");
+        }
+    }
+}
+
+#[test]
+fn real_cargo_names_every_member_that_changes_line() {
+    let range = "sample = '>=1.0, <3'\n";
+    let own = "sample = '1.0'\n";
+    let any = "sample = '>=1'\n";
+    for (case, b, c, msg, summary, moves) in [
+        (
+            "the workspace",
+            INHERIT,
+            "",
+            shared("2.0.0"),
+            "Update Cargo.lock for a, b.",
+            "Also moves sample to 2.0.0 in a, b.",
+        ),
+        (
+            "one member",
+            INHERIT,
+            "",
+            member("upgrade", &["a"], "2.0.0"),
+            "Also moves sample to 2.0.0 in b.",
+            "Also moves sample to 2.0.0 in b.",
+        ),
+        (
+            "own and inherited",
+            own,
+            any,
+            member("upgrade", &["a", "b"], "2.0.0"),
+            "Also moves sample to 2.0.0 in c.",
+            "Also moves sample to 2.0.0 in c.",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: range,
+            a: INHERIT,
+            b,
+            c,
+            ..Setup::default()
+        }
+        .build();
+        f.cargo(&["update", "-p", "sample@2.1.0", "--precise", "1.0.0"]);
+        assert_eq!(f.locked(), ["1.0.0"], "{case}");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["summary"], summary, "{case}");
+        assert_eq!(plan["moves"], moves, "{case}");
+        assert_eq!(plan["quick"], false, "{case}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(f.locked(), ["2.0.0"], "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_may_keep_a_range_on_another_version() {
+    let mut f = Setup {
+        a: "sample = '>=1.0, <3'\n",
+        b: "sample = '2'\n",
+        c: "sample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    let msg = member("upgrade", &["b"], "2.0.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["summary"], "Cargo may also move sample in a.");
+    assert_eq!(plan["moves"], "Cargo may also move sample in a.");
+    assert_eq!(plan["quick"], false);
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.0.0", "2.0.0"]);
+}
+
+#[test]
+fn real_cargo_names_the_other_section_of_a_selected_member() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n[dev-dependencies]\nsample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    let msg = member("upgrade", &["a"], "1.1.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    let moves = "Also moves sample to 1.1.0 in a (dev-dependencies).";
+    assert_eq!(plan["summary"], moves);
+    assert_eq!(plan["moves"], moves);
+    assert_eq!(plan["quick"], true);
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(
+        f.requirement("a/Cargo.toml", "dev-dependencies", "sample"),
+        "1.0"
+    );
+    assert_eq!(f.locked(), ["1.1.0"]);
 }
