@@ -1,5 +1,4 @@
 use super::*;
-use changes::same_line;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, Item};
 
@@ -206,6 +205,11 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
         }
     }
     Ok(locked)
+}
+
+/// Whether Cargo treats the two versions as compatible, so it keeps only one.
+pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
+    a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
 }
 
 /// The crates.io versions of `name` in the lockfile that are compatible with `version`.

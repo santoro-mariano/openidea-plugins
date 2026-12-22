@@ -932,7 +932,11 @@ fn compatible_versions() {
         serde_json::from_str(include_str!("tests/version-lines.json")).unwrap();
     for (a, b, same) in cases {
         let parse = |v: &str| semver::Version::parse(v).unwrap();
-        assert_eq!(changes::same_line(&parse(&a), &parse(&b)), same, "{a} {b}");
+        assert_eq!(
+            workspace::same_line(&parse(&a), &parse(&b)),
+            same,
+            "{a} {b}"
+        );
     }
 }
 

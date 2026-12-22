@@ -2,7 +2,7 @@ use super::*;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
-use workspace::{Declaration, Dependency, LOCK, ROOT, inherits, locked, parse, section};
+use workspace::{Declaration, Dependency, LOCK, ROOT, inherits, locked, parse, same_line, section};
 
 type Files = BTreeMap<String, String>;
 #[derive(Default)]
@@ -766,11 +766,6 @@ impl Plan {
         }
         Ok(files)
     }
-}
-
-/// Whether Cargo treats the two versions as compatible, so it keeps only one.
-pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
-    a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
 }
 
 /// One `=`, `^` or `~` requirement. Lists, wildcards and ranges open the review.
