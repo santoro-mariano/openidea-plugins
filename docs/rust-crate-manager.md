@@ -98,8 +98,8 @@ crate name to update:
 
 - A blue arrow is a compatible version and applies at once, unless
   [the review](#review-cargo-changes) opens first: several members share the
-  `=` or `~` pin it replaces, or another entry of the crate blocks the version
-  or has no known installed version.
+  `=` or `~` pin it replaces, a `[patch]` can replace the crate, or another
+  entry of the crate is not sure to move with it.
 - An amber arrow is a breaking version and opens the review first.
 
 In a member view, an arrow on an inherited dependency can change the
@@ -141,6 +141,10 @@ names it:
   change that entry in the file the review names.
 - An install changes no other entry. It only names the ones that block it.
 
+An entry whose range also allows an incompatible version, such as `>=1` or `*`,
+can end on another version than the one you picked. The review then opens and
+says that Cargo may move it.
+
 Updating an inherited dependency within the shared requirement leaves the root
 manifest alone and changes Cargo.lock. A version outside it, from a member view
 or **Workspace**, rewrites the requirement in the root manifest:
@@ -151,19 +155,27 @@ or **Workspace**, rewrites the requirement in the root manifest:
 - An `=` pin stays a pin, and a `~` requirement stays a `~` requirement.
 
 A newer compatible version outside an `=` or `~` requirement applies in one
-click when one member inherits it, and the footer names the members that move.
-With two or more, the review opens first. A breaking or older version always
-opens it. When you update or install a version, the selected members get the one
-you picked, or the change fails. A member that inherits an existing requirement
-gets a version that Cargo picks within it.
+click when one member inherits it and nothing else in
+[the table](#review-cargo-changes) opens the review. The footer names the
+members that move. When two or more members inherit it, the review opens first.
+A breaking or older version always opens it. When you update or install a
+version, the selected members get the one you picked, or the change fails. A
+member that inherits an existing requirement gets a version that Cargo picks
+within it.
+
+A `[patch]` that is only in Cargo's configuration file is not seen until
+Cargo.lock lists it. If a member also names a folder of its own for a patched
+crate, the panel cannot always tell which one Cargo uses. In both cases a change
+that does not reach the version you picked fails, and your files are restored.
 
 ## Review Cargo changes
 
-Compatible updates, new installs, feature changes and **Add to workspace**
-apply in one click. The footer then says what changed, and names other members
-that moved with it. It says that a member may have moved when its range also
-allows another version in Cargo.lock. Versions are compatible when they share a
-major version (for `0.x`, the minor; for `0.0.x`, the patch).
+Compatible updates, new installs, feature changes and **Add to workspace** apply
+in one click when nothing in the table below opens the review. The footer then
+says what changed, and names other members that moved with it. After a review it
+can also say that Cargo may have moved a member, when that is not certain.
+Versions are compatible when they share a major version (for `0.x`, the minor;
+for `0.0.x`, the patch).
 
 OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 
@@ -176,9 +188,10 @@ OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 | Older version | It goes back from the installed version, or from a compatible one in Cargo.lock |
 | Install in a member without the crate | It would move another compatible version in Cargo.lock |
 | Shared `=` or `~` requirement | The version is outside it, and two or more members inherit it |
-| Entry you did not select | It blocks the new version, or its installed version is not known |
-| Requirement | It is a list, a wildcard or a `<` or `>` range |
-| Setting a version | There is no Cargo.lock, or no single installed version to replace |
+| Patched crate | You install, inherit or update it, and `[patch]` in the root Cargo.toml names it or Cargo.lock lists the patch as unused. **Add to workspace** and **Apply features** still apply at once |
+| Entry you did not select | It blocks the new version, its range also allows an incompatible one, it does not use a crates.io package, or its installed version is not known |
+| Requirement | The entry you change has a list, a wildcard or a `<` or `>` range |
+| Setting a version | There is no Cargo.lock, or no single installed version from crates.io to replace |
 | Any change | A [release cooldown](#release-cooldown) is set |
 
 In the review, select a changed file to inspect the numbered diff. Green lines
