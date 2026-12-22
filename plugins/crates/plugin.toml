@@ -1,7 +1,7 @@
 id = "santoro-mariano.rust-crate-manager"
 name = "Rust Crate Manager"
 version = "0.1.5"
-description = "Reads Cargo metadata, queries crates.io and applies confirmed Cargo dependency changes."
+description = "Reads Cargo metadata, queries crates.io and applies Cargo dependency changes, with a review where needed and Undo."
 authors = ["Mariano Santoro"]
 license = "MIT"
 change-notes-file = "dist/whats-new.md"
@@ -20,9 +20,9 @@ optional = ["net:crates.io", "project.write"]
 
 [capabilities.reasons]
 "project.read" = "Read workspace manifests and Cargo.lock to review dependency changes."
-"process:cargo" = "Read Cargo metadata, run local cargo-audit checks when available, preview changes and run confirmed Cargo operations."
+"process:cargo" = "Read Cargo metadata, run local cargo-audit checks when available, preview changes and run Cargo for the changes you apply."
 "net:crates.io" = "Search crates, load features and check public registry dependencies for updates."
-"project.write" = "Save confirmed workspace and member manifest edits."
+"project.write" = "Save workspace and member manifest edits, undo the last change and restore files after a failed one."
 
 [[contributes.views]]
 id = "crates"

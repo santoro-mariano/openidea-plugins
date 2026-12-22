@@ -3,7 +3,7 @@
     "releasePolicy": {
       "type": "string",
       "title": "Release cooldown",
-      "description": "Limit suggested versions. Refresh the Crates panel after changing settings. Update all is unavailable while filtering.",
+      "description": "Limit suggested versions. While a cooldown is set, every change opens the review and Update all is unavailable. Refresh the Crates panel after changing settings.",
       "enum": ["off", "days", "date"],
       "enumOptions": [
         { "value": "off", "label": "Off" },
