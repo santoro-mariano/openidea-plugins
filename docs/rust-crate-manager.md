@@ -98,7 +98,8 @@ crate name to update:
 
 - A blue arrow is a compatible version and applies at once, unless
   [the review](#review-cargo-changes) opens first: several members share the
-  `=` or `~` pin it replaces, or another direct entry has to change too.
+  `=` or `~` pin it replaces, or another entry of the crate blocks the version
+  or has no known installed version.
 - An amber arrow is a breaking version and opens the review first.
 
 In a member view, an arrow on an inherited dependency can change the
@@ -125,33 +126,44 @@ the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
 features are declared on those members. Standalone packages have no arrow.
 
-Update adjusts the member requirement, preserving `=` and `~` pins. If another
-direct entry of the crate blocks a member's new version, that entry is updated
-too, after a review. Members with their own entry and members that inherit can
-be updated together when the shared requirement allows the version. Remove
-affects only the selected members, but Cargo also drops a workspace declaration
-that no member inherits any more.
+Update adjusts the member requirement, preserving `=` and `~` pins. Members with
+their own entry and members that inherit can be updated together when the shared
+requirement allows the version. Remove affects only the selected members, but
+Cargo also drops a workspace declaration that no member inherits any more.
 
-Updating an inherited dependency within the shared requirement changes only
-Cargo.lock. A version outside it, from a member view or **Workspace**, rewrites
-the requirement in the root manifest:
+Another entry of the crate can block the new version. The review then opens and
+names it:
+
+- An update, of members or of **Workspace**, also updates a member's own entry
+  that uses a compatible version.
+- An entry that is inherited, renamed or for one target stays as it is, and so
+  does one on the major version you are leaving. If Cargo refuses the update,
+  change that entry in the file the review names.
+- An install changes no other entry. It only names the ones that block it.
+
+Updating an inherited dependency within the shared requirement leaves the root
+manifest alone and changes Cargo.lock. A version outside it, from a member view
+or **Workspace**, rewrites the requirement in the root manifest:
 
 - Every member that inherits the dependency gets the new requirement.
-- A member with its own entry keeps that entry.
+- A member with its own entry keeps it, unless its requirement blocks the new
+  version. Then it is updated too, after a review.
 - An `=` pin stays a pin, and a `~` requirement stays a `~` requirement.
 
 A newer compatible version outside an `=` or `~` requirement applies in one
 click when one member inherits it, and the footer names the members that move.
 With two or more, the review opens first. A breaking or older version always
-opens it. When you update a version, Cargo.lock gets the one you
-picked, or the change fails.
+opens it. When you update or install a version, the selected members get the one
+you picked, or the change fails. A member that inherits an existing requirement
+gets a version that Cargo picks within it.
 
 ## Review Cargo changes
 
 Compatible updates, new installs, feature changes and **Add to workspace**
 apply in one click. The footer then says what changed, and names other members
-that moved with it. Versions are compatible when they share a major version
-(for `0.x`, the minor; for `0.0.x`, the patch).
+that moved with it. It says that a member may have moved when its range also
+allows another version in Cargo.lock. Versions are compatible when they share a
+major version (for `0.x`, the minor; for `0.0.x`, the patch).
 
 OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 
@@ -164,7 +176,7 @@ OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 | Older version | It goes back from the installed version, or from a compatible one in Cargo.lock |
 | Install in a member without the crate | It would move another compatible version in Cargo.lock |
 | Shared `=` or `~` requirement | The version is outside it, and two or more members inherit it |
-| Direct entry you did not select | It blocks a member's new version, so it has to change too |
+| Entry you did not select | It blocks the new version, or its installed version is not known |
 | Requirement | It is a list, a wildcard or a `<` or `>` range |
 | Setting a version | There is no Cargo.lock, or no single installed version to replace |
 | Any change | A [release cooldown](#release-cooldown) is set |
