@@ -463,6 +463,32 @@ fn a_workspace_update_says_what_it_writes() {
     }
 }
 
+/// `b` has a crate that Cargo.lock names no registry for, and there is no graph.
+#[test]
+fn an_entry_of_unknown_version_opens_the_review() {
+    let lock = format!("[[package]]\nname='sample'\nversion='2.0.0'\nsource='{REG}'\n");
+    let patched = lock.replace(REG, "git+https://example.org/sample");
+    let member = |name: &str| {
+        format!("[[package]]\nname='{name}'\nversion='0.1.0'\ndependencies=['sample']\n")
+    };
+    let spec = json!({"name":"sample","source":REG,"req":"^2","features":[],"optional":false,"uses_default_features":true});
+    let package = |name: &str, dependencies: Value| json!({"id":name,"name":name,"version":"0.1.0","manifest_path":format!("/project/{name}/Cargo.toml"),"dependencies":dependencies});
+    for (a, version) in [(json!([spec]), "2.1.0"), (json!([]), "2.0.0")] {
+        let h = World::default().build();
+        let packages = [package("a", a), package("b", json!([spec]))];
+        process(
+            &h,
+            json!({"workspace_root":"/project","workspace_members":["a","b"],"packages":packages,"resolve":null}),
+            false,
+        );
+        for (sample, known) in [(&lock, true), (&patched, false)] {
+            h.add_file(LOCK, &format!("{sample}{}{}", member("a"), member("b")));
+            let msg = change("add", &["a"], version);
+            assert_eq!(quick(&h, msg), known, "{version} {sample}");
+        }
+    }
+}
+
 #[test]
 fn nothing_is_quick_during_a_cooldown() {
     let policies: [&[(&str, &str)]; 3] = [

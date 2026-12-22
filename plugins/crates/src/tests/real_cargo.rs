@@ -1459,3 +1459,48 @@ fn real_cargo_sees_an_optional_entry_that_is_off() {
         assert_eq!(f.locked(), ["1.1.0"]);
     }
 }
+
+#[test]
+fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
+    let plain = "sample = '1.0'\n";
+    // A manifest edited after Cargo.lock was written.
+    type Edit = fn(&Fixture);
+    let edits: [(&str, &str, Edit, &str, &[&str]); 2] = [
+        (
+            "another line",
+            "[dev-dependencies]\nsample = '1'\n",
+            |f| {
+                let text = disk(&f.host, "b/Cargo.toml").replace("'1'", "'2'");
+                f.host.add_file("b/Cargo.toml", &text);
+            },
+            "sample in b (dev-dependencies) requires ^2, but its installed version is not known. Cargo may change it too.",
+            &["1.1.0", "2.1.0"],
+        ),
+        (
+            "not in the lockfile yet",
+            "",
+            |f| f.append("b/Cargo.toml", "sample = '1'\n"),
+            "sample in b (dependencies) requires ^1, but its installed version is not known. Cargo may change it too.",
+            &["1.1.0"],
+        ),
+    ];
+    for (case, b, edit, summary, locked) in edits {
+        let mut f = Setup {
+            a: plain,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        edit(&f);
+        let manifest = disk(&f.host, "b/Cargo.toml");
+        let msg = member("upgrade", &["a"], "1.1.0");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], false, "{case}: {plan}");
+        assert_eq!(plan["summary"], summary, "{case}");
+        assert_eq!(plan["moves"], "", "{case}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(disk(&f.host, "b/Cargo.toml"), manifest, "{case}");
+        assert_eq!(f.locked(), locked, "{case}");
+    }
+}

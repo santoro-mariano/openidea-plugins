@@ -645,7 +645,7 @@ impl Plan {
             && (effect.gains.is_empty() || old.is_empty());
         // Declaring at the root alone resolves nothing, so it moves nobody.
         let resolves = !(effect.entries.is_empty() && effect.gains.is_empty());
-        if old.is_empty() || !resolves {
+        if !resolves {
             return Ok(String::new());
         }
         let asked = |member: &String| {
@@ -655,16 +655,29 @@ impl Plan {
                     .iter()
                     .any(|e| e.member.as_ref() == Some(member))
         };
-        let mut others: BTreeSet<_> = info
-            .deps
-            .iter()
-            .filter(|d| {
-                d.name == name
-                    && !asked(&d.member)
-                    && d.version.split(", ").any(|v| old.contains(&v))
-            })
-            .map(|d| d.member.as_str())
-            .collect();
+        let mut others = BTreeSet::new();
+        let mut unclear = String::new();
+        for d in &info.deps {
+            if d.name != name || !d.registry || asked(&d.member) {
+                continue;
+            }
+            let mut versions = d
+                .version
+                .split(", ")
+                .filter(|v| admits(&d.req, v))
+                .peekable();
+            if versions.peek().is_none() {
+                self.quick = false;
+                unclear.push_str(&format!(
+                    "{name} in {} ({}) requires {}, but its installed version is not known. Cargo may change it too. ",
+                    d.member,
+                    section(&d.kind)?,
+                    d.req
+                ));
+            } else if versions.any(|v| old.contains(&v)) {
+                others.insert(d.member.as_str());
+            }
+        }
         let sentence = |members: &BTreeSet<&str>| {
             if members.is_empty() {
                 return String::new();
@@ -674,11 +687,11 @@ impl Plan {
         };
         if others.is_empty() && info.used_by_dependencies(name, &old) {
             self.moves = format!("Dependencies of dependencies move to {name} {new} too.");
-            return Ok(self.moves.clone());
+            return Ok(unclear + &self.moves);
         }
         self.moves = sentence(&others);
         others.retain(|member| !named.contains(*member));
-        Ok(sentence(&others))
+        Ok((unclear + &sentence(&others)).trim_end().to_owned())
     }
     /// Moves the workspace's version and returns the requirement it had to write.
     fn shared_update(
