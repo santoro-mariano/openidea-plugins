@@ -232,7 +232,7 @@ fn failed_apply(c: &mut Criterion) {
                     applied["error"].as_str().unwrap().contains("locked no"),
                     "{applied}"
                 );
-                assert_eq!(applied["diff"], "No changes.");
+                assert_eq!(applied["unchanged"], true);
                 (host, panel)
             },
             BatchSize::PerIteration,

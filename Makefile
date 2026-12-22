@@ -21,6 +21,7 @@ check: check-versions
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
+	cargo test --locked -p rust-crate-manager --bench panel
 
 check-versions:
 	python3 tools/plugin_versions.py

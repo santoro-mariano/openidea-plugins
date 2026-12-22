@@ -32,8 +32,8 @@ package or workspace root. Review the project and save edits first.
 
 ## Crate Manager benchmarks and browser flows
 
-`make check` runs each page benchmark case once, and CI also runs each Rust
-benchmark once. Neither records times. To measure them, run
+`make check` runs each page and Rust benchmark case once, and CI does the same
+on three systems. It records no times. To measure them, run
 
 ```sh
 cargo bench --locked -p rust-crate-manager --bench panel
