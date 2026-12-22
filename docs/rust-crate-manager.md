@@ -96,7 +96,9 @@ preview updates Cargo.lock, which can affect other workspace members.
 In **Workspace** or an individual package, click the **↑ version** beside the
 crate name to update:
 
-- A blue arrow is a compatible version and applies at once.
+- A blue arrow is a compatible version and applies at once, unless
+  [the review](#review-cargo-changes) opens first: several members share the
+  `=` or `~` pin it replaces, or another direct entry has to change too.
 - An amber arrow is a breaking version and opens the review first.
 
 In a member view, an arrow on an inherited dependency can change the
@@ -107,7 +109,9 @@ button. Removing always asks first. Select the crate name to see details or
 choose between multiple declarations.
 Choose a version to see its feature checkboxes. Dimmed features are already
 enabled by the manifest or the selected defaults. Clear Default features to
-choose those flags individually. Remove explicit features in Cargo.toml.
+choose those flags individually. A choice for an inherited dependency is
+written to the member, not to the workspace declaration. Remove explicit
+features in Cargo.toml.
 
 ## Install and inherit dependencies
 
@@ -121,8 +125,12 @@ the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
 features are declared on those members. Standalone packages have no arrow.
 
-Update adjusts the member requirement, preserving `=` and `~` pins. Remove affects
-only the selected members.
+Update adjusts the member requirement, preserving `=` and `~` pins. If another
+direct entry of the crate blocks a member's new version, that entry is updated
+too, after a review. Members with their own entry and members that inherit can
+be updated together when the shared requirement allows the version. Remove
+affects only the selected members, but Cargo also drops a workspace declaration
+that no member inherits any more.
 
 Updating an inherited dependency within the shared requirement changes only
 Cargo.lock. A version outside it, from a member view or **Workspace**, rewrites
@@ -133,8 +141,9 @@ the requirement in the root manifest:
 - An `=` pin stays a pin, and a `~` requirement stays a `~` requirement.
 
 A newer compatible version outside an `=` or `~` requirement applies in one
-click, and the footer names the members that move. A breaking or older version
-opens the review first. When you update a version, Cargo.lock gets the one you
+click when one member inherits it, and the footer names the members that move.
+With two or more, the review opens first. A breaking or older version always
+opens it. When you update a version, Cargo.lock gets the one you
 picked, or the change fails.
 
 ## Review Cargo changes
@@ -154,6 +163,8 @@ OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 | New version | It is breaking or a pre-release |
 | Older version | It goes back from the installed version, or from a compatible one in Cargo.lock |
 | Install in a member without the crate | It would move another compatible version in Cargo.lock |
+| Shared `=` or `~` requirement | The version is outside it, and two or more members inherit it |
+| Direct entry you did not select | It blocks a member's new version, so it has to change too |
 | Requirement | It is a list, a wildcard or a `<` or `>` range |
 | Setting a version | There is no Cargo.lock, or no single installed version to replace |
 | Any change | A [release cooldown](#release-cooldown) is set |
@@ -173,7 +184,8 @@ message names what it could not put back:
 
 - A file you edited by hand while the change ran, if Cargo was not writing it.
   Your edit stays.
-- A file it cannot write, for example without `project.write`.
+- A file it cannot write, for example without `project.write`, or one that has
+  unsaved edits in the editor.
 - A Cargo.lock that did not exist before. It stays.
 
 Do not edit Cargo.lock, or a manifest Cargo is writing, while a change runs.
@@ -189,8 +201,11 @@ failed change does not replace it.
 Undo is refused, and writes nothing, if one of those files or Cargo.lock has
 changed since or has unsaved edits.
 
-If a change alters no file, the footer says **Nothing changed** and there is
-nothing to undo, including the change before it.
+If a change alters no file, the footer says **Nothing changed**. The change
+before it can still be undone, and the footer names it when it knows it.
+
+**Undo** is there again after the panel reloads, as long as the files are still
+as the change left them.
 
 The footer explains why when Undo is not offered for other reasons:
 
