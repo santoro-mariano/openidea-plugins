@@ -22,6 +22,8 @@ pub struct Plan {
     requirements: bool,
     /// Crate and version to lock once the commands have resolved the change.
     precise: Option<(String, semver::Version)>,
+    /// Versions on other lines that the chosen entries leave, moved after `precise`.
+    leaves: Vec<semver::Version>,
     /// What the change does to the versions of one crate. Without it the review opens.
     effect: Option<Effect>,
     /// The change may apply without the review dialog, unless a cooldown is set.
@@ -231,6 +233,11 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
     }
     if let Some((name, version)) = &plan.precise {
         output.push(format!("$ cargo update -p {name} --precise {version}"));
+        for old in &plan.leaves {
+            output.push(format!(
+                "$ cargo update -p {name}@{old} --precise {version}"
+            ));
+        }
     }
     let names: BTreeMap<_, _> = info.members.iter().map(|(m, p)| (p, m.as_str())).collect();
     let files: BTreeMap<_, _> = plan
@@ -661,11 +668,7 @@ impl Plan {
         }
         let chosen = |d: &&&Dependency| r.members.contains(&d.member) && d.kind == r.kind;
         for dep in refs.iter().filter(chosen).filter(|d| d.shared) {
-            if !version.is_empty()
-                && (r.action != "update" && mixed(refs, r).is_some()
-                    || installs
-                    || new_requirement(&dep.req, version)?.is_some())
-            {
+            if !version.is_empty() && (installs || new_requirement(&dep.req, version)?.is_some()) {
                 return Err(mixed(refs, r).unwrap_or_else(|| SHARED_REQUIREMENT.into()));
             }
         }
@@ -710,6 +713,13 @@ impl Plan {
         if !adds.is_empty() {
             self.add_all(adds);
             self.requirements = true;
+            // Cargo keeps an inherited entry on another line that its requirement admits.
+            let new = semver::Version::parse(version).map_err(|_| "Invalid version")?;
+            self.leaves = installed
+                .into_iter()
+                .filter_map(|v| semver::Version::parse(v).ok())
+                .filter(|v| !same_line(v, &new))
+                .collect();
             return self.lock_later(&r.name, version);
         }
         for from in installed {
@@ -866,6 +876,13 @@ impl Plan {
                 if from != version {
                     let cmd = precise(&format!("{name}@{from}"), &version);
                     output.push_str(&run(project, &cmd, task)?);
+                }
+                for old in &self.leaves {
+                    let lock = disk_text(project, LOCK)?;
+                    if locked(&lock, name, old)?.contains(&old.to_string()) {
+                        let cmd = precise(&format!("{name}@{old}"), &version);
+                        output.push_str(&run(project, &cmd, task)?);
+                    }
                 }
             }
             Ok(())

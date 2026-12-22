@@ -228,6 +228,30 @@ fn preview_with_another_pin(c: &mut Criterion) {
     });
 }
 
+/// One own and one inherited entry, with a feature for both.
+fn preview_own_and_inherited(c: &mut Criterion) {
+    let mut project = project();
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"1\"");
+    let message = json!({"op":"preview","action":"upgrade","name":"shared00","version":"1.1.0",
+        "members":["member00","member01"],"kind":"normal","features":["extra"]});
+    c.bench_function("preview own and inherited", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                assert_eq!(
+                    reply["files"],
+                    json!({"member01/Cargo.toml":"member01"}),
+                    "{reply}"
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Applies the previewed update, confirmed as the review dialog does.
 fn apply(host: &MockHost, panel: &mut Panel, plan: &Value) -> Value {
     let confirmed = format!("review:apply:{}", plan["token"].as_str().unwrap());
@@ -321,6 +345,7 @@ criterion_group!(
     preview_removal,
     preview_update,
     preview_with_another_pin,
+    preview_own_and_inherited,
     apply_and_undo,
     update_two_pins,
     failed_apply

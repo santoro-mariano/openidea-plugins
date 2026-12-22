@@ -493,6 +493,59 @@ fn a_selection_of_own_and_inherited_entries_says_how_to_split_it() {
 }
 
 #[test]
+fn own_and_inherited_entries_change_together() {
+    let world = |root, own, installed| World {
+        root,
+        a: Some((own, installed)),
+        b: Some((SHARED, installed)),
+        ..World::default()
+    };
+    let old: &[&str] = &["1.0.0"];
+    let new: &[&str] = &["1.1.0"];
+    for (root, own, installed, version, command, quick) in [
+        ("1.0", "1.0", old, "1.1.0", "sample@1.1.0", true),
+        ("1.0", "=1.0.0", old, "1.1.0", "sample@=1.1.0", true),
+        ("1.0", "1.0", new, "1.0.0", "sample@1.0.0", false),
+        (">=1", "1.0", old, "1.1.0", "sample@1.1.0", false),
+    ] {
+        // The page names the action from the first entry it finds.
+        for action in ["update", "upgrade"] {
+            for members in [["a", "b"], ["b", "a"]] {
+                let h = world(root, own, installed).build();
+                let msg = change(action, &members, version);
+                let plan = preview(&h, &mut Panel::default(), msg).unwrap();
+                assert_eq!(
+                    plan["preview"],
+                    format!(
+                        "$ cargo add {command} -p a\nok\n$ cargo update -p sample --precise {version}"
+                    ),
+                    "{root} {own} {action} {members:?}"
+                );
+                assert_eq!(plan["quick"], quick, "{root} {own} {action} {members:?}");
+            }
+        }
+    }
+
+    // The version is outside the shared requirement: two different changes.
+    for root in ["~1.0", "=1.0.0"] {
+        for action in ["update", "upgrade"] {
+            for members in [["a", "b"], ["b", "a"]] {
+                let h = world(root, "1.0", old).build();
+                let before = [ROOT, "a/Cargo.toml", "b/Cargo.toml"].map(|path| read(&h, path));
+                let msg = change(action, &members, "1.1.0");
+                let error = preview(&h, &mut Panel::default(), msg).unwrap_err();
+                assert!(
+                    error.starts_with("These members have their own version of sample: a."),
+                    "{error}"
+                );
+                let after = [ROOT, "a/Cargo.toml", "b/Cargo.toml"].map(|path| read(&h, path));
+                assert_eq!(after, before);
+            }
+        }
+    }
+}
+
+#[test]
 fn a_workspace_update_over_several_installed_versions_names_them() {
     let h = World {
         root: ">=1",

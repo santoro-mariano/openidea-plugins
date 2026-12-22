@@ -1178,6 +1178,58 @@ fn real_cargo_keeps_the_feature_choices_of_an_inherited_entry() {
 }
 
 #[test]
+fn real_cargo_changes_own_and_inherited_entries_together() {
+    let bare = "sample = { version = '1.0', default-features = false }\n";
+    for (own, requirement) in [
+        ("sample = '1.0'\n", "1.1.0"),
+        (PIN, "=1.1.0"),
+        ("sample = '~1.0.0'\n", "~1.1.0"),
+        (bare, "1.1.0"),
+    ] {
+        for (a, b, names) in [(own, INHERIT, ["a", "b"]), (INHERIT, own, ["b", "a"])] {
+            for action in ["update", "upgrade"] {
+                let mut f = Setup {
+                    shared: "sample = '1.0'\n",
+                    a,
+                    b,
+                    ..Setup::default()
+                }
+                .build();
+                let root = disk(&f.host, ROOT);
+                let result = f.change(choose(action, &["a", "b"], "1.1.0", &["late"], None));
+                assert!(result["error"].is_null(), "{own} {action}: {result}");
+                let [own_member, inheritor] = names;
+                let path = format!("{own_member}/Cargo.toml");
+                let found = f.requirement(&path, "dependencies", "sample");
+                assert_eq!(found, requirement, "{own} {action}");
+                let off = (own == bare).then_some(false);
+                assert_eq!(f.choices(own_member), (words(&["late"]), off), "{action}");
+                assert_eq!(f.choices(inheritor), (words(&["late"]), None), "{action}");
+                assert!(f.inherits(inheritor), "{own} {action}");
+                assert_eq!(f.locked(), ["1.1.0"], "{own} {action}");
+                assert_eq!(disk(&f.host, ROOT), root);
+            }
+        }
+    }
+
+    // The shared requirement admits both lines, so the lockfile would keep the old one.
+    for (a, b) in [("sample = '1.0'\n", INHERIT), (INHERIT, "sample = '1.0'\n")] {
+        let mut f = Setup {
+            shared: "sample = '1'\n",
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let root = disk(&f.host, ROOT).replace("sample = '1'", "sample = '>=1'");
+        f.host.add_file(ROOT, &root);
+        let result = f.change(member("upgrade", &["a", "b"], "2.0.0"));
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(f.locked(), ["2.0.0"]);
+    }
+}
+
+#[test]
 fn real_cargo_restores_a_feature_choice_it_refuses() {
     for (case, lock, msg) in [
         (
