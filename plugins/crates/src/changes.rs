@@ -778,12 +778,7 @@ impl Plan {
                 names.extend(missing.into_iter().map(String::as_str));
             }
             Ok(true)
-        })?;
-        // Without a version to change, a feature must not bring another one.
-        if r.version.is_empty() && semver::Version::parse(&d.version).is_ok() {
-            self.lock_later(&d.name, &d.version)?;
-        }
-        Ok(())
+        })
     }
     /// Queues the commands. One that may write nothing runs first, while the old
     /// requirements still resolve: after another it could fail and prove nothing.
