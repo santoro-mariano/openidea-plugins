@@ -217,6 +217,14 @@ fn locked_versions(text: &str) -> Outcome<BTreeMap<(String, String, String), BTr
     Ok(locked)
 }
 
+/// Whether the requirement admits the version. An unreadable one admits none.
+pub fn admits(requirement: &str, version: &str) -> bool {
+    matches!(
+        (semver::VersionReq::parse(requirement), semver::Version::parse(version)),
+        (Ok(requirement), Ok(version)) if requirement.matches(&version)
+    )
+}
+
 /// Whether Cargo treats the two versions as compatible, so it keeps only one.
 pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
     a.major == b.major && (a.major > 0 || a.minor == b.minor && (a.minor > 0 || a.patch == b.patch))
@@ -348,13 +356,8 @@ impl Workspace {
         if project.exists(LOCK).map_err(explain)? {
             files.insert(LOCK.into(), disk_text(project, LOCK)?);
         }
-        let locked = if nodes.is_empty()
-            && let Some(lock) = files.get(LOCK)
-        {
-            locked_versions(lock)?
-        } else {
-            BTreeMap::new()
-        };
+        // Read only when the graph gives a crates.io entry no version.
+        let mut locked = None;
         let mut members = BTreeMap::new();
         let mut deps = vec![];
         let mut owners: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
@@ -391,10 +394,20 @@ impl Workspace {
                     }
                 }
                 if registry
-                    && let Some(found) =
-                        locked.get(&(p.name.clone(), p.version.clone(), d.name.clone()))
+                    && versions.is_empty()
+                    && let Some(lock) = files.get(LOCK)
                 {
-                    versions.extend(found.iter().cloned());
+                    if locked.is_none() {
+                        locked = Some(locked_versions(lock)?);
+                    }
+                    let key = (p.name.clone(), p.version.clone(), d.name.clone());
+                    if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
+                        // The lockfile lists a member's versions, not the entries that use them.
+                        versions.extend(found.iter().filter(|v| admits(&d.req, v)).cloned());
+                        if versions.is_empty() {
+                            versions.clone_from(found);
+                        }
+                    }
                 }
                 deps.push(Dependency {
                     name: d.name.clone(),

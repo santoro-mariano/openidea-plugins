@@ -245,6 +245,25 @@ impl Fixture {
             Ok(out)
         });
     }
+    /// Makes Cargo refuse the dependency graph, as while a crate is not downloaded.
+    fn without_graph(&self) {
+        let dir = self.disk.dir.clone();
+        self.host.on_process("cargo", move |args, _| {
+            if args[0] == "metadata" && !args.iter().any(|a| a == "--no-deps") {
+                return Ok(ProcessOutput {
+                    status: Some(101),
+                    stdout: String::new(),
+                    stderr: "the graph is not available".into(),
+                });
+            }
+            Ok(real(&dir, args))
+        });
+    }
+    /// Adds text to a file by hand.
+    fn append(&self, path: &str, text: &str) {
+        let old = disk(&self.host, path);
+        self.host.add_file(path, &format!("{old}{text}"));
+    }
     fn after(&self, hook: impl Fn(&MockHost, &[String]) + 'static) {
         *self.disk.after.borrow_mut() = Box::new(hook);
     }
@@ -1353,4 +1372,90 @@ fn undo_is_not_offered_for_a_new_lockfile() {
         result["undo"],
         "Undo is not offered: this change created Cargo.lock."
     );
+}
+
+/// How a workspace comes to have no dependency graph, or keeps it.
+#[derive(Debug, Clone, Copy)]
+enum Graph {
+    There,
+    Refused,
+    /// A dependency that Cargo.lock does not have yet.
+    Outdated,
+}
+
+#[test]
+fn real_cargo_leaves_entries_on_another_line_alone() {
+    for graph in [Graph::There, Graph::Refused, Graph::Outdated] {
+        for (dev, version, quick, locked) in [
+            ("2", "1.1.0", true, ["1.1.0", "2.1.0"]),
+            ("2", "2.0.0", false, ["1.0.0", "2.0.0"]),
+            ("=2.0.0", "1.1.0", true, ["1.1.0", "2.0.0"]),
+        ] {
+            let case = format!("{graph:?} {dev} {version}");
+            let b = if dev == "2" {
+                "sample = '1'\n[dev-dependencies]\nsample = '2'\n"
+            } else {
+                "sample = '1'\n[dev-dependencies]\nsample = '=2.0.0'\n"
+            };
+            let mut f = Setup {
+                a: "sample = '1.0'\n",
+                b,
+                ..Setup::default()
+            }
+            .build();
+            match graph {
+                Graph::There => {}
+                Graph::Refused => f.without_graph(),
+                Graph::Outdated => f.append("a/Cargo.toml", "early = '1.0'\n"),
+            }
+            let msg = member("upgrade", &["a"], version);
+            let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+            assert_eq!(plan["quick"], quick, "{case}: {plan}");
+            assert_eq!(
+                plan["summary"],
+                format!("Also moves sample to {version} in b."),
+                "{case}"
+            );
+            let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+            assert!(result["error"].is_null(), "{case}: {result}");
+            assert!(disk(&f.host, "b/Cargo.toml").ends_with(b), "{case}");
+            assert_eq!(f.locked(), locked, "{case}");
+        }
+    }
+}
+
+#[test]
+fn real_cargo_sees_an_optional_entry_that_is_off() {
+    for (req, quick, summary, after) in [
+        ("1.0", true, "Also moves sample to 1.1.0 in b.", "1.0"),
+        (
+            "=1.0.0",
+            false,
+            "Also updates sample in b (dependencies) from =1.0.0 to =1.1.0.",
+            "=1.1.0",
+        ),
+    ] {
+        let b = match req {
+            "1.0" => "sample = { version = '1.0', optional = true }\n",
+            _ => "sample = { version = '=1.0.0', optional = true }\n",
+        };
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let msg = member("upgrade", &["a"], "1.1.0");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], quick, "{plan}");
+        assert_eq!(plan["summary"], summary);
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(
+            f.requirement("b/Cargo.toml", "dependencies", "sample"),
+            after
+        );
+        assert!(disk(&f.host, "b/Cargo.toml").contains("optional = true"));
+        assert_eq!(f.locked(), ["1.1.0"]);
+    }
 }

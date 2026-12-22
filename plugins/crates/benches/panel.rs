@@ -14,6 +14,8 @@ const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
 struct Project {
     files: Vec<(String, String)>,
     metadata: String,
+    /// Cargo refuses the dependency graph, as while a crate is not downloaded.
+    no_graph: bool,
 }
 
 fn project() -> Project {
@@ -73,7 +75,11 @@ fn project() -> Project {
     let metadata = json!({"workspace_root":"/project","workspace_members":members,
         "packages":packages,"resolve":{"nodes":nodes}})
     .to_string();
-    Project { files, metadata }
+    Project {
+        files,
+        metadata,
+        no_graph: false,
+    }
 }
 
 /// `project()` with two members that pin a crate of their own.
@@ -116,7 +122,11 @@ fn host(project: &Project) -> MockHost {
         host.add_file(path, text);
     }
     let metadata = project.metadata.clone();
+    let no_graph = project.no_graph;
     host.on_process("cargo", move |args, _| match args[0].as_str() {
+        "metadata" if no_graph && !args.iter().any(|a| a == "--no-deps") => {
+            Err(Error::Failed("offline".into()))
+        }
         "metadata" => Ok(ProcessOutput {
             status: Some(0),
             stdout: metadata.clone(),
@@ -172,6 +182,28 @@ fn request(c: &mut Criterion, name: &str, message: Value) {
 
 fn load_workspace(c: &mut Criterion) {
     request(c, "load workspace", json!({"op":"workspace"}));
+}
+
+/// Every version comes from Cargo.lock.
+fn load_workspace_without_the_dependency_graph(c: &mut Criterion) {
+    let mut project = project();
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    metadata["resolve"] = Value::Null;
+    project.metadata = metadata.to_string();
+    project.no_graph = true;
+    c.bench_function("load workspace without the dependency graph", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &json!({"op":"workspace"}));
+                assert_eq!(reply["resolved"], false);
+                let deps = reply["deps"].as_array().unwrap();
+                assert!(deps.iter().all(|dep| dep["version"] == "1.0.0"), "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
 }
 
 /// The last change left a record, which is compared with every file.
@@ -368,6 +400,7 @@ fn failed_apply(c: &mut Criterion) {
 criterion_group!(
     benches,
     load_workspace,
+    load_workspace_without_the_dependency_graph,
     load_workspace_with_an_undo_record,
     preview_removal,
     preview_update,

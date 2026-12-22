@@ -3,7 +3,8 @@ use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
-    Declaration, Dependency, LOCK, ROOT, disk_text, inherits, locked, parse, same_line, section,
+    Declaration, Dependency, LOCK, ROOT, admits, disk_text, inherits, locked, parse, same_line,
+    section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -1089,6 +1090,7 @@ fn blocking(
         let on_line = dep
             .version
             .split(", ")
+            .filter(|v| admits(&dep.req, v))
             .any(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, &new)));
         if chosen || !dep.registry || !on_line {
             continue;
