@@ -140,6 +140,16 @@ pub fn relative(root: &str, manifest: &str) -> Outcome<String> {
     }
     Ok(rel.into())
 }
+/// The text of a project file on disk, without a byte order mark. `read_file`
+/// returns the editor's text instead, which can be older than what Cargo wrote.
+pub fn disk_text(project: &host::Project, path: &str) -> Outcome<String> {
+    let bytes = project.read_bytes(path).map_err(explain)?;
+    let text = String::from_utf8(bytes).map_err(|e| format!("Cannot read {path}. {e}"))?;
+    Ok(match text.strip_prefix('\u{feff}') {
+        Some(rest) => rest.into(),
+        None => text,
+    })
+}
 fn git(source: &Option<String>) -> bool {
     source.as_deref().is_some_and(|s| s.starts_with("git+"))
 }
@@ -334,9 +344,9 @@ impl Workspace {
             .flat_map(|g| &g.nodes)
             .map(|n| (&n.id, &n.deps))
             .collect();
-        let mut files = BTreeMap::from([(ROOT.into(), project.read_file(ROOT).map_err(explain)?)]);
+        let mut files = BTreeMap::from([(ROOT.into(), disk_text(project, ROOT)?)]);
         if project.exists(LOCK).map_err(explain)? {
-            files.insert(LOCK.into(), project.read_file(LOCK).map_err(explain)?);
+            files.insert(LOCK.into(), disk_text(project, LOCK)?);
         }
         let locked = if nodes.is_empty()
             && let Some(lock) = files.get(LOCK)
@@ -353,7 +363,7 @@ impl Workspace {
             let path = relative(&root, &p.manifest_path)?;
             members.insert(p.name.clone(), path.clone());
             if !files.contains_key(&path) {
-                files.insert(path.clone(), project.read_file(&path).map_err(explain)?);
+                files.insert(path.clone(), disk_text(project, &path)?);
             }
             let doc = parse(&files[&path])?;
             for d in &p.dependencies {

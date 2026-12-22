@@ -90,6 +90,7 @@ fn search_uses_host_http_without_a_process() {
 use openidea_plugin::{HttpResponse, ProcessOutput, mock::MockHost};
 use workspace::{LOCK, ROOT};
 
+mod editor;
 mod quick;
 mod real_cargo;
 mod undo;
@@ -160,6 +161,11 @@ fn apply(h: &MockHost, p: &mut Panel, plan: &Value) -> Outcome<Value> {
 }
 fn read(h: &MockHost, path: &str) -> String {
     h.invocation().project().unwrap().read_file(path).unwrap()
+}
+/// The text on disk, whatever an editor holds.
+fn disk(h: &MockHost, path: &str) -> String {
+    let bytes = h.invocation().project().unwrap().read_bytes(path).unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 fn membership(changes: Value) -> Value {
     json!({"action":"membership","key":"sample","name":"sample","changes":changes})

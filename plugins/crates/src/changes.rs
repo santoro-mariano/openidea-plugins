@@ -2,7 +2,9 @@ use super::*;
 use serde::Deserialize;
 use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
-use workspace::{Declaration, Dependency, LOCK, ROOT, inherits, locked, parse, same_line, section};
+use workspace::{
+    Declaration, Dependency, LOCK, ROOT, disk_text, inherits, locked, parse, same_line, section,
+};
 
 type Files = BTreeMap<String, String>;
 #[derive(Default)]
@@ -718,7 +720,7 @@ impl Plan {
                 output.push_str(&run(project, cmd, task)?);
             }
             if let Some((name, version)) = &self.precise {
-                let lock = project.read_file(LOCK).map_err(explain)?;
+                let lock = disk_text(project, LOCK)?;
                 let from = locked(&lock, name, version)?
                     .into_iter()
                     .next()
@@ -815,7 +817,7 @@ impl Plan {
                     || written.contains(path)
                     || self.writes.values().any(|named| named == *path)
             })
-            .map(|(path, before)| (path, before, project.read_file(path).map_err(explain)))
+            .map(|(path, before)| (path, before, disk_text(project, path)))
             .collect();
         let mut problems = vec![];
         for (path, before, current) in after {
@@ -846,10 +848,10 @@ impl Plan {
     fn snapshot(&self, project: &host::Project) -> Outcome<Files> {
         let mut files = Files::new();
         for path in self.before.keys().filter(|p| p.as_str() != LOCK) {
-            files.insert(path.clone(), project.read_file(path).map_err(explain)?);
+            files.insert(path.clone(), disk_text(project, path)?);
         }
         if project.exists(LOCK).map_err(explain)? {
-            files.insert(LOCK.into(), project.read_file(LOCK).map_err(explain)?);
+            files.insert(LOCK.into(), disk_text(project, LOCK)?);
         }
         Ok(files)
     }
@@ -969,12 +971,13 @@ pub fn undo(project: &host::Project, task: &host::Task) -> Outcome<Value> {
     Ok(json!({"diff":diff(&after, &before),"undone":true}))
 }
 
+/// Refuses unless `path` holds `text` on disk and no editor has unsaved edits
+/// of it. An editor may show other line endings than the file has.
 fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {
-    let bytes = project.read_bytes(path).map_err(explain)?;
-    let disk = std::str::from_utf8(&bytes)
-        .map_err(|e| e.to_string())?
-        .trim_start_matches('\u{feff}');
-    if disk != text && disk.replace("\r\n", "\n") != text.replace("\r\n", "\n") {
+    let shown = project.read_file(path).map_err(explain)?;
+    if disk_text(project, path)? != text
+        || shown.replace("\r\n", "\n") != text.replace("\r\n", "\n")
+    {
         return Err(format!(
             "{path} changed or has unsaved edits. Save and preview again."
         ));
@@ -983,7 +986,7 @@ fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {
 }
 
 fn replace(project: &host::Project, path: &str, expected: &str, content: &str) -> Outcome<()> {
-    if project.read_file(path).map_err(explain)? != expected {
+    if disk_text(project, path)? != expected {
         return Err(format!("{path} {CHANGED}"));
     }
     project.write_file(path, content).map_err(explain)

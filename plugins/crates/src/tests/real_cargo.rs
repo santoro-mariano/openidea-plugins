@@ -23,7 +23,7 @@ pub fn sync_out() {
     };
     let project = disk.host.invocation().project().unwrap();
     for path in &disk.paths {
-        if let Ok(text) = project.read_file(path) {
+        if let Ok(text) = project.read_bytes(path) {
             fs::write(disk.dir.join(path), text).unwrap();
         }
     }
@@ -218,16 +218,21 @@ impl Fixture {
             Ok(out)
         });
     }
+    /// Opens a saved file: the editor keeps this text when Cargo writes the file.
+    fn open(&self, path: &str) {
+        let text = disk(&self.host, path);
+        self.host.open_editor(path, "toml", &text, &[]);
+    }
     fn after(&self, hook: impl Fn(&MockHost, &[String]) + 'static) {
         *self.disk.after.borrow_mut() = Box::new(hook);
     }
     fn files(&self) -> Vec<String> {
         let paths = self.disk.paths.iter();
-        paths.map(|path| read(&self.host, path)).collect()
+        paths.map(|path| disk(&self.host, path)).collect()
     }
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
-        let lock = workspace::parse(&read(&self.host, LOCK)).unwrap();
+        let lock = workspace::parse(&disk(&self.host, LOCK)).unwrap();
         lock["package"]
             .as_array_of_tables()
             .unwrap()
@@ -544,6 +549,50 @@ fn real_cargo_changes_and_restores_a_single_crate() {
         assert_eq!(result["unchanged"], true, "{result}");
         assert_eq!(f.files(), before);
     }
+}
+
+#[test]
+fn real_cargo_writes_to_an_open_file_are_noticed() {
+    let two = || Setup {
+        a: "sample = '1.0'\n",
+        b: "sample = '1.0'\n",
+        ..Setup::default()
+    };
+    // The mock refuses to write a file that is open, so this one stays changed.
+    let mut f = two().build();
+    f.open("a/Cargo.toml");
+    f.fail_add_for("b");
+    let result = f.change(member("upgrade", &["a", "b"], "2.0.0"));
+    assert!(
+        error(&result).contains("Could not restore a/Cargo.toml."),
+        "{result}"
+    );
+    assert_eq!(result["unchanged"], false);
+    assert!(
+        !result["diff"].as_str().unwrap().contains("Every file"),
+        "{result}"
+    );
+    drop(f);
+
+    let mut f = two().build();
+    let before = f.files();
+    f.open("a/Cargo.toml");
+    let result = f.change(member("upgrade", &["a"], "2.0.0"));
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["unchanged"], false);
+    assert_eq!(result["undo"], "");
+    let root = f.disk.dir.to_str().unwrap();
+    let record = store::load(root).unwrap();
+    assert_eq!(record.files["a/Cargo.toml"].0, before[1]);
+    assert_eq!(record.files["a/Cargo.toml"].1, f.files()[1]);
+    drop(f);
+
+    // The version Cargo just locked is read from the disk too.
+    let mut f = two().build();
+    f.open(LOCK);
+    let result = f.change(member("upgrade", &["a"], "2.0.0"));
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.0.0", "2.0.0"]);
 }
 
 #[test]
