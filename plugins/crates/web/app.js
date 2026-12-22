@@ -245,6 +245,11 @@ function report(msg) {
   // A one-click change and Undo keep the list where it was. A failure shows its diff.
   if (msg.diff && !msg.error && (msg.undone || applied?.quick)) {
     reselect = selection && (selection.key || selection.name);
+    if (!selection) {
+      // What is left on screen describes an earlier change.
+      $("diff").hidden = true;
+      $("empty").hidden = false;
+    }
     updates = [];
     tasks = [];
     enqueue("workspace");

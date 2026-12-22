@@ -851,6 +851,44 @@ test("the reload after a change keeps what was picked meanwhile", () => {
   }
 });
 
+test("the diff of an earlier change goes with the next one", () => {
+  const reviewed = () => {
+    const page = changingPanel();
+    page.start(false);
+    page.finish(page.applied);
+    page.finish(page.workspace("1.1.0"));
+    assert.equal(page.$("diff").hidden, false);
+    assert.equal(page.$("empty").hidden, true);
+    return page;
+  };
+  for (const next of [
+    ({ finish }) => finish({ diff: "Restored", undone: true }),
+    ({ start, finish, applied }) => {
+      start();
+      finish(applied);
+    },
+  ]) {
+    const page = reviewed();
+    next(page);
+    assert.equal(page.$("diff").hidden, true, String(next));
+    assert.equal(page.$("empty").hidden, false, String(next));
+  }
+  const { $, start, finish, applied } = reviewed();
+  start();
+  finish({ ...applied, diff: "what failed", error: "resolver said no" });
+  assert.equal($("diff").hidden, false);
+  assert.equal($("diff").textContent, "what failed");
+});
+
+test("hiding an earlier diff leaves the selected crate on screen", () => {
+  const { ctx, $, row, start, finish, applied } = changingPanel();
+  ctx.choose(row("sun"));
+  start();
+  finish(applied);
+  assert.equal($("details").hidden, false);
+  assert.equal($("empty").hidden, true);
+});
+
 test("version labels include UTC dates without changing Cargo values", () => {
   const { ctx, $, sent } = detailsPanel();
   ctx.showVersions(
