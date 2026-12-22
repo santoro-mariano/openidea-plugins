@@ -25,23 +25,62 @@ pub struct Plan {
     precise: Option<(String, semver::Version)>,
     /// Versions on other lines that the chosen entries leave, moved after `precise`.
     leaves: Vec<semver::Version>,
-    /// What the change does to the versions of one crate. Without it the review opens.
-    effect: Option<Effect>,
+    /// The crate a change of one crate is about.
+    name: String,
+    /// What the change does to that crate. Without it the review opens.
+    change: Option<Change>,
     /// The change may apply without the review dialog, unless a cooldown is set.
     quick: bool,
     /// The sentence that names who else the change moves.
     moves: String,
 }
 
-/// What a change of one crate writes, recorded by the code that builds the change.
-#[derive(Default)]
-struct Effect {
-    name: String,
-    /// The version that will be installed, empty when nothing tells. `None`: it stays.
-    version: Option<String>,
-    entries: Vec<Entry>,
-    /// The members that get the crate.
-    gains: BTreeSet<String>,
+/// What a change does to one crate, recorded by the code that builds it.
+enum Change {
+    /// Entries or members get a version that the user chose.
+    Installs {
+        version: String,
+        entries: Vec<Entry>,
+        /// The members that get the crate.
+        gains: Vec<String>,
+    },
+    /// Members inherit a declaration with one version installed. Cargo may give
+    /// them another one that the declaration admits.
+    Expects {
+        version: String,
+        declaration: Entry,
+        gains: Vec<String>,
+    },
+    /// The workspace root declares the crate, and nobody uses the declaration yet.
+    Declares { version: String },
+    /// Entries get features and keep their version.
+    Stays { entries: Vec<Entry> },
+    /// Members get the crate at a version that Cargo chooses.
+    CargoPicks,
+}
+impl Change {
+    /// The version the rest of the workspace is compared with.
+    fn version(&self) -> Option<&str> {
+        match self {
+            Self::Installs { version, .. }
+            | Self::Expects { version, .. }
+            | Self::Declares { version } => Some(version),
+            Self::Stays { .. } | Self::CargoPicks => None,
+        }
+    }
+    fn entries(&self) -> &[Entry] {
+        match self {
+            Self::Installs { entries, .. } | Self::Stays { entries } => entries,
+            Self::Expects { declaration, .. } => std::slice::from_ref(declaration),
+            Self::Declares { .. } | Self::CargoPicks => &[],
+        }
+    }
+    fn gains(&self) -> &[String] {
+        match self {
+            Self::Installs { gains, .. } | Self::Expects { gains, .. } => gains,
+            Self::Declares { .. } | Self::Stays { .. } | Self::CargoPicks => &[],
+        }
+    }
 }
 /// A `cargo add` that gives one entry its new requirement.
 struct Add {
@@ -431,11 +470,7 @@ impl Plan {
                 d.key == name
             }
         });
-        let mut effect = Effect {
-            name: name.into(),
-            version: (!version.is_empty()).then(|| version.clone()),
-            ..Default::default()
-        };
+        self.name = name.into();
         let verb = match action {
             "update" | "upgrade" => "Update",
             "add" if version.is_empty() => "Configure",
@@ -457,7 +492,9 @@ impl Plan {
                     self.add_root(info, name, r.fields(false))?;
                     review.summary =
                         "Declare at the workspace root only. No members will opt in.".into();
-                    self.effect = Some(effect);
+                    self.change = Some(Change::Declares {
+                        version: version.clone(),
+                    });
                 }
                 ("update", Some(d), false)
                     if d.registry
@@ -476,11 +513,14 @@ impl Plan {
                         None => format!("Update {lock}"),
                     };
                     review.named.clone_from(&d.inheritors);
-                    effect.entries.push(Entry {
-                        rewritten,
-                        ..Entry::workspace(d)
+                    self.change = Some(Change::Installs {
+                        version: version.clone(),
+                        entries: vec![Entry {
+                            rewritten,
+                            ..Entry::workspace(d)
+                        }],
+                        gains: vec![],
                     });
-                    self.effect = Some(effect);
                 }
                 ("update", Some(d), false) if d.version.contains(',') => {
                     return Err(format!(
@@ -516,6 +556,11 @@ impl Plan {
                 return Err("Choose a new dependency to install".into());
             }
             let mut fields = r.fields(shared);
+            let mut change = Change::Installs {
+                version: version.clone(),
+                entries: vec![],
+                gains: r.members.clone(),
+            };
             review.summary = format!(
                 "{} in {}",
                 if shared {
@@ -542,8 +587,15 @@ impl Plan {
                     review
                         .summary
                         .push_str(&format!(". Using existing workspace requirement {}", d.req));
-                    effect.version = Some(d.version.clone());
-                    effect.entries.push(Entry::workspace(d));
+                    change = if semver::Version::parse(&d.version).is_ok() {
+                        Change::Expects {
+                            version: d.version.clone(),
+                            declaration: Entry::workspace(d),
+                            gains: r.members.clone(),
+                        }
+                    } else {
+                        Change::CargoPicks
+                    };
                 } else {
                     let mut root = r.fields(false);
                     root.remove("features");
@@ -556,16 +608,13 @@ impl Plan {
                     Ok(true)
                 })?;
             }
-            effect.gains.extend(r.members.iter().cloned());
-            self.effect = Some(effect);
+            self.change = Some(change);
             return Ok(());
         }
         if action == "remove" {
             return self.remove_members(info, r, &refs, review);
         }
-        self.member_change(info, r, &refs, &mut effect, review)?;
-        self.effect = Some(effect);
-        Ok(())
+        self.member_change(info, r, &refs, review)
     }
     fn remove_members(
         &mut self,
@@ -604,22 +653,27 @@ impl Plan {
     fn skips_review(&self) -> bool {
         self.quick && matches!(Cooldown::read(), Ok(None))
     }
-    /// Judges a change by the effect its builder recorded, the lockfile and the
+    /// Judges a change by what its builder recorded, the lockfile and the
     /// workspace, never by the request: it is quick only when nothing goes back,
     /// leaves its compatibility line, reaches a member that was not asked for or
     /// replaces a pin that several members share.
     /// Returns who else moves, without the members in `named`.
     fn judge(&mut self, info: &Workspace, named: &BTreeSet<String>) -> Outcome<String> {
-        let Some(effect) = &self.effect else {
+        let Some(change) = &self.change else {
             return Ok(String::new());
         };
-        let name = effect.name.as_str();
-        let Some(version) = &effect.version else {
-            // Features alone: the version stays.
-            self.quick =
-                effect.gains.is_empty() && effect.entries.iter().all(|e| plain(&e.requirement));
+        let name = self.name.as_str();
+        let Some(version) = change.version() else {
+            self.quick = match change {
+                Change::Stays { entries } => entries.iter().all(|e| plain(&e.requirement)),
+                Change::Installs { .. }
+                | Change::Expects { .. }
+                | Change::Declares { .. }
+                | Change::CargoPicks => false,
+            };
             return Ok(String::new());
         };
+        let (entries, gains) = (change.entries(), change.gains());
         let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
             return Ok(String::new());
         };
@@ -634,7 +688,7 @@ impl Plan {
             .map(|(_, text)| text.as_str())
             .collect();
         self.quick = new.pre.is_empty()
-            && effect.entries.iter().all(|e| {
+            && entries.iter().all(|e| {
                 e.asked
                     && !e.shared_pin()
                     && plain(&e.requirement)
@@ -642,18 +696,14 @@ impl Plan {
                         .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
             })
             && held.iter().all(|(v, _)| not_newer(v))
-            && (effect.gains.is_empty() || old.is_empty());
+            && (gains.is_empty() || old.is_empty());
         // Declaring at the root alone resolves nothing, so it moves nobody.
-        let resolves = !(effect.entries.is_empty() && effect.gains.is_empty());
+        let resolves = !(entries.is_empty() && gains.is_empty());
         if !resolves {
             return Ok(String::new());
         }
         let asked = |member: &String| {
-            effect.gains.contains(member)
-                || effect
-                    .entries
-                    .iter()
-                    .any(|e| e.member.as_ref() == Some(member))
+            gains.contains(member) || entries.iter().any(|e| e.member.as_ref() == Some(member))
         };
         let mut others = BTreeSet::new();
         let mut unclear = String::new();
@@ -717,7 +767,6 @@ impl Plan {
         info: &Workspace,
         r: &Request,
         refs: &[&Dependency],
-        effect: &mut Effect,
         review: &mut Review,
     ) -> Outcome<()> {
         let version = r.version.as_str();
@@ -733,11 +782,13 @@ impl Plan {
         }
         let mut adds = vec![];
         let mut installed = BTreeSet::new();
+        let mut entries = vec![];
+        let mut gains = vec![];
         for member in &r.members {
             let mut known = false;
             for dep in refs.iter().filter(chosen).filter(|d| d.member == *member) {
                 known = true;
-                effect.entries.push(Entry::own(dep));
+                entries.push(Entry::own(dep));
                 if !dep.registry {
                     return Err(REPLACE.into());
                 }
@@ -760,15 +811,28 @@ impl Plan {
                 if !installs {
                     return Err("Choose a version of an installed dependency".into());
                 }
-                effect.gains.insert(member.clone());
+                gains.push(member.clone());
                 adds.push(Add::choices(info, r, member, None));
             }
         }
+        if !version.is_empty() && !installs {
+            adds.extend(blocking(info, r, refs, &mut entries, review)?);
+        }
+        self.change = Some(if !version.is_empty() {
+            Change::Installs {
+                version: version.into(),
+                entries,
+                gains,
+            }
+        } else if gains.is_empty() {
+            Change::Stays { entries }
+        } else {
+            Change::CargoPicks
+        });
         if version.is_empty() || installs {
             self.add_all(adds);
             return Ok(());
         }
-        adds.extend(blocking(info, r, refs, effect, review)?);
         if !adds.is_empty() {
             self.add_all(adds);
             self.requirements = true;
@@ -1092,7 +1156,7 @@ fn blocking(
     info: &Workspace,
     r: &Request,
     refs: &[&Dependency],
-    effect: &mut Effect,
+    entries: &mut Vec<Entry>,
     review: &mut Review,
 ) -> Outcome<Vec<Add>> {
     let new = semver::Version::parse(&r.version).map_err(|_| "Invalid version")?;
@@ -1129,7 +1193,7 @@ fn blocking(
             ));
             adds.push(Add::requirement(info, dep, &requirement));
         }
-        effect.entries.push(Entry {
+        entries.push(Entry {
             asked: false,
             ..Entry::own(dep)
         });
