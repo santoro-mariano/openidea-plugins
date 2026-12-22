@@ -652,6 +652,64 @@ fn a_git_entry_of_the_same_name_is_not_named() {
     assert_eq!(plan["quick"], true);
 }
 
+/// A patch replaces the crates.io package, and Cargo.lock names its own source.
+#[test]
+fn an_install_can_come_from_a_patch() {
+    const GIT: &str = "git+https://example.org/sample?branch=fix";
+    let sample = |v: &str, source: &str| {
+        let source = match source {
+            "" => String::new(),
+            GIT => format!("source='{GIT}#0123456789abcdef'\n"),
+            _ => format!("source='{source}'\n"),
+        };
+        format!("[[package]]\nname='sample'\nversion='{v}'\n{source}")
+    };
+    let member = |name: &str, edge: &str| {
+        format!("[[package]]\nname='{name}'\nversion='0.1.0'\ndependencies=['{edge}']\n")
+    };
+    let mixed = sample("1.1.0", GIT) + &sample("2.1.0", REG);
+    let same = sample("1.1.0", GIT) + &sample("1.1.0", REG);
+    for (case, lock, error) in [
+        (
+            "Git",
+            sample("1.1.0", GIT) + &member("b", "sample"),
+            Value::Null,
+        ),
+        (
+            "a folder",
+            sample("1.1.0", "") + &member("b", "sample"),
+            Value::Null,
+        ),
+        (
+            "two lines",
+            mixed.clone() + &member("b", "sample 1.1.0"),
+            Value::Null,
+        ),
+        (
+            "two sources of one version",
+            same + &member("b", &format!("sample 1.1.0 ({GIT})")),
+            Value::Null,
+        ),
+        (
+            "only another member",
+            mixed + &member("a", "sample 1.1.0") + &member("b", "sample 2.1.0"),
+            json!("Cargo.lock does not show which sample version b uses."),
+        ),
+        (
+            "a patch nobody uses",
+            "[[patch.unused]]\nname='sample'\nversion='1.1.0'\n".into(),
+            json!("Cargo locked no sample version compatible with 1.1.0."),
+        ),
+    ] {
+        let h = World::default().build();
+        h.add_file(LOCK, &lock);
+        let mut p = Panel::default();
+        let plan = preview(&h, &mut p, change("add", &["b"], "1.1.0")).unwrap();
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        assert_eq!(reply["error"], error, "{case}");
+    }
+}
+
 #[test]
 fn nothing_is_quick_during_a_cooldown() {
     let policies: [&[(&str, &str)]; 3] = [

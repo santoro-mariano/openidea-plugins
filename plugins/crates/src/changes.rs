@@ -4,7 +4,7 @@ use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
     Declaration, Dependency, LOCK, LockedVersions, ROOT, admits, admitted, disk_text, inherits,
-    locked, locked_versions, parse, same_line, section,
+    locked, locked_anywhere, locked_versions, parse, same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -195,16 +195,29 @@ struct Use {
     requirement: String,
     /// The change promises this entry the chosen version.
     promised: bool,
+    /// The member also has the crate from Git, a folder or another registry.
+    elsewhere: bool,
 }
 impl Use {
-    /// The versions Cargo.lock lists for the member that this entry can use.
+    /// The versions Cargo.lock lists for the member that this entry can use. A
+    /// patch gives a crates.io entry a package from another source. Beside an
+    /// entry that names such a source itself, that package counts only when
+    /// nothing else fits.
     fn found(&self, name: &str, lock: &LockedVersions) -> Vec<semver::Version> {
         let key = (self.member.clone(), self.package.clone(), name.to_owned());
-        let listed = lock.get(&key).into_iter().flatten();
-        listed
-            .filter_map(|v| semver::Version::parse(v).ok())
-            .filter(|v| admits(&self.requirement, v))
-            .collect()
+        let listed = |registry_only: bool| -> BTreeSet<_> {
+            let packages = lock.get(&key).into_iter().flatten();
+            packages
+                .filter(|p| p.registry || !registry_only)
+                .filter_map(|p| semver::Version::parse(&p.version).ok())
+                .filter(|v| admits(&self.requirement, v))
+                .collect()
+        };
+        let mut found = listed(false);
+        if self.elsewhere && found.len() > 1 {
+            found = listed(true);
+        }
+        found.into_iter().collect()
     }
 }
 
@@ -346,6 +359,10 @@ fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) 
         package: info.member_versions[member].clone(),
         requirement: requirement.into(),
         promised,
+        elsewhere: info
+            .deps
+            .iter()
+            .any(|d| d.name == name && d.member == *member && !d.registry),
     };
     let old = info.deps.iter().filter(|d| d.name == name && d.registry);
     old.map(|d| {
@@ -1339,7 +1356,10 @@ impl Plan {
                     continue;
                 }
                 return Err(
-                    if !locked(&lock, name)?.iter().any(|v| same_line(v, &new)) {
+                    if !locked_anywhere(&lock, name)?
+                        .iter()
+                        .any(|v| same_line(v, &new))
+                    {
                         format!("Cargo locked no {name} version compatible with {new}.")
                     } else if let [kept] = found.as_slice() {
                         format!("Cargo kept {name} {kept} for {}, not {new}.", entry.member)
@@ -1687,6 +1707,7 @@ fn remove_uses(parent: &mut Item, key: &str) -> bool {
 mod tests {
     use super::*;
     use openidea_plugin::mock::MockHost;
+    use workspace::Locked;
 
     #[test]
     fn a_lockfile_no_command_touched_stays_as_edited() {
@@ -1909,6 +1930,7 @@ mod tests {
                 package: "0.1.0".into(),
                 requirement: requirement.into(),
                 promised: true,
+                elsewhere: false,
             };
             let plan = Plan {
                 uses: vec![entry("a", requirement), entry(member, other)],
@@ -1921,6 +1943,58 @@ mod tests {
                 expected,
                 "{requirement} beside {other} of {member}: {version}"
             );
+        }
+    }
+
+    #[test]
+    fn a_package_of_an_own_source_is_not_a_patch() {
+        let package = |version: &str, registry| Locked {
+            version: version.into(),
+            registry,
+        };
+        let (range, git, crates_io) = (">=1, <3", false, true);
+        for (case, requirement, elsewhere, packages, expected) in [
+            (
+                "a patch beside crates.io",
+                range,
+                false,
+                [package("1.1.0", git), package("2.0.0", crates_io)],
+                &["1.1.0", "2.0.0"][..],
+            ),
+            (
+                "an own source beside crates.io",
+                range,
+                true,
+                [package("1.1.0", git), package("2.0.0", crates_io)],
+                &["2.0.0"],
+            ),
+            (
+                "a patch beside an own source",
+                "=1.1.0",
+                true,
+                [package("1.1.0", git), package("2.0.0", git)],
+                &["1.1.0"],
+            ),
+            (
+                "either could be the patch",
+                range,
+                true,
+                [package("1.1.0", git), package("2.0.0", git)],
+                &[],
+            ),
+        ] {
+            let entry = Use {
+                member: "a".into(),
+                package: "0.1.0".into(),
+                requirement: requirement.into(),
+                promised: true,
+                elsewhere,
+            };
+            let key = ("a".into(), "0.1.0".into(), "sample".into());
+            let lock = LockedVersions::from([(key, BTreeSet::from(packages))]);
+            let found = entry.found("sample", &lock);
+            let found: Vec<_> = found.iter().map(ToString::to_string).collect();
+            assert_eq!(found, expected, "{case}");
         }
     }
 

@@ -267,6 +267,19 @@ impl Fixture {
         assert_eq!(out.status, Some(0), "{args:?} {}", out.stderr);
         sync_in(&args);
     }
+    /// Replaces crates.io's `sample` with a folder at this version.
+    fn patch(&self, version: &str) {
+        let dir = self.disk.dir.join("patched");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            format!("[package]\nname = 'sample'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
+        )
+        .unwrap();
+        self.append(ROOT, "[patch.crates-io]\nsample = { path = 'patched' }\n");
+        self.cargo(&["generate-lockfile"]);
+    }
     /// Adds text to a file by hand.
     fn append(&self, path: &str, text: &str) {
         let old = disk(&self.host, path);
@@ -2078,4 +2091,173 @@ fn real_cargo_leaves_the_shared_pin_to_the_workspace() {
     let result = f.change(shared("1.1.0"));
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(f.locked(), ["1.1.0"]);
+}
+
+#[test]
+fn real_cargo_installs_a_patched_version() {
+    let two = "sample = '2.0'\n";
+    let install = || member("add", &["b"], "1.1.0");
+    for (case, shared_req, a, c, patched, msg, chosen, others) in [
+        ("an install", "", "", "", "1.1.0", install(), "1.1.0", ""),
+        (
+            "an install beside a declaration",
+            "sample = '1.0'\n",
+            INHERIT,
+            "",
+            "1.1.0",
+            install(),
+            "1.1.0",
+            "",
+        ),
+        (
+            "a new declaration",
+            "",
+            "",
+            "",
+            "1.1.0",
+            inherit(&["b"], "1.1.0"),
+            "1.1.0",
+            "",
+        ),
+        (
+            "an own pin",
+            "",
+            PIN,
+            "",
+            "1.1.0",
+            member("upgrade", &["a"], "1.1.0"),
+            "1.1.0",
+            "",
+        ),
+        (
+            "a shared pin",
+            PIN,
+            INHERIT,
+            "",
+            "1.1.0",
+            shared("1.1.0"),
+            "1.1.0",
+            "",
+        ),
+        (
+            "a breaking update",
+            "",
+            "sample = '1.0'\n",
+            "",
+            "2.0.0",
+            member("upgrade", &["a"], "2.0.0"),
+            "2.0.0",
+            "",
+        ),
+        // The other line comes from crates.io.
+        (
+            "an install beside another line",
+            "",
+            "",
+            two,
+            "1.1.0",
+            install(),
+            "1.1.0",
+            "2.1.0",
+        ),
+        (
+            "an own pin beside another line",
+            "",
+            PIN,
+            two,
+            "1.1.0",
+            member("upgrade", &["a"], "1.1.0"),
+            "1.1.0",
+            "2.1.0",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            c,
+            ..Setup::default()
+        }
+        .build();
+        f.patch(patched);
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        let mut expected = vec![chosen];
+        expected.extend((!others.is_empty()).then_some(others));
+        assert_eq!(f.locked(), expected, "{case}");
+        let lock = workspace::parse(&disk(&f.host, LOCK)).unwrap();
+        let mut packages = lock["package"].as_array_of_tables().unwrap().iter();
+        let sample = packages.find(|p| {
+            p["name"].as_str() == Some("sample") && p["version"].as_str() == Some(chosen)
+        });
+        assert!(sample.unwrap().get("source").is_none(), "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_fails_when_a_patch_has_another_version() {
+    let one = "sample = '1.0'\n";
+    for (case, shared_req, a, b, c, patched, msg, reason) in [
+        (
+            "an own entry",
+            "",
+            one,
+            "",
+            "",
+            "1.1.0",
+            member("upgrade", &["a"], "1.0.0"),
+            "Cargo kept sample 1.1.0 for a, not 1.0.0.",
+        ),
+        (
+            "a shared one",
+            one,
+            INHERIT,
+            "",
+            "",
+            "1.1.0",
+            shared("1.2.0"),
+            "Cargo kept sample 1.1.0 for a, not 1.2.0.",
+        ),
+        // `c` keeps the patched version, which says nothing about `a`.
+        (
+            "only another member has it",
+            RANGE,
+            INHERIT,
+            one,
+            "sample = '2.0'\n",
+            "2.1.0",
+            shared("2.1.0"),
+            "Cargo kept sample 1.2.0 for a, not 2.1.0.",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b,
+            c,
+            ..Setup::default()
+        }
+        .build();
+        f.patch(patched);
+        let before = f.files();
+        let result = f.change(msg);
+        assert_eq!(error(&result), reason, "{case}");
+        assert_eq!(f.files(), before, "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_updates_an_optional_entry_that_is_off_with_all() {
+    let entry = "sample = { version = '1.0', optional = true }\n";
+    let mut f = Setup {
+        a: entry,
+        ..Setup::default()
+    }
+    .build();
+    let msg = json!({"action":"updateAll","scope":"a","specs":["sample@1.0.0"]});
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false);
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.2.0"]);
+    assert!(disk(&f.host, "a/Cargo.toml").ends_with(entry));
 }

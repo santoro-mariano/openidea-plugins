@@ -156,68 +156,71 @@ pub fn disk_text(project: &host::Project, path: &str) -> Outcome<String> {
 fn git(source: &Option<String>) -> bool {
     source.as_deref().is_some_and(|s| s.starts_with("git+"))
 }
-pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<String>>;
-/// The crates.io versions the lockfile lists for each member, by the member's
-/// name and version and the crate's name.
+/// A package that Cargo.lock lists.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Locked {
+    pub version: String,
+    /// It comes from crates.io, not from a folder, Git or another registry.
+    pub registry: bool,
+}
+pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<Locked>>;
+/// The versions the lockfile lists for each member, by the member's name and
+/// version and the crate's name.
 pub fn locked_versions(text: &str) -> Outcome<LockedVersions> {
-    let mut locked = BTreeMap::new();
+    let mut locked = LockedVersions::new();
     let doc = parse(text)?;
     let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) else {
         return Ok(locked);
     };
-    let mut versions: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    let field = |p: &toml_edit::Table, key, missing: &str| {
+        let value = p.get(key).and_then(Item::as_str).map(str::to_owned);
+        value.ok_or(missing.to_owned())
+    };
+    // A dependency names a Git source without the commit.
+    let source = |p: &toml_edit::Table| {
+        let source = p.get("source").and_then(Item::as_str)?;
+        Some(source.split('#').next().unwrap_or(source).to_owned())
+    };
+    let mut known: BTreeMap<String, Vec<(Locked, Option<String>)>> = BTreeMap::new();
     for p in packages {
-        if p.get("source").and_then(Item::as_str) == Some(REGISTRY) {
-            versions
-                .entry(
-                    p.get("name")
-                        .and_then(Item::as_str)
-                        .ok_or("Bad lockfile name")?,
-                )
-                .or_default()
-                .insert(
-                    p.get("version")
-                        .and_then(Item::as_str)
-                        .ok_or("Bad lockfile version")?,
-                );
-        }
-    }
-    for p in packages {
-        if p.contains_key("source") {
-            continue;
-        }
-        let Some(deps) = p.get("dependencies").and_then(Item::as_array) else {
-            continue;
+        let source = source(p);
+        let package = Locked {
+            version: field(p, "version", "Bad lockfile version")?,
+            registry: source.as_deref() == Some(REGISTRY),
         };
-        for dep in deps.iter().filter_map(|v| v.as_str()) {
+        let name = field(p, "name", "Bad lockfile name")?;
+        known.entry(name).or_default().push((package, source));
+    }
+    for p in packages.iter().filter(|p| !p.contains_key("source")) {
+        let deps = p.get("dependencies").and_then(Item::as_array);
+        for dep in deps.into_iter().flatten().filter_map(|v| v.as_str()) {
             let mut fields = dep.split_whitespace();
             let Some(name) = fields.next() else { continue };
-            let Some(candidates) = versions.get(name) else {
-                continue;
+            let version = fields.next();
+            let from = fields.next().map(|s| s.trim_matches(['(', ')']));
+            let named: Vec<_> = known
+                .get(name)
+                .into_iter()
+                .flatten()
+                .filter(|(package, source)| {
+                    version.is_none_or(|v| package.version == v)
+                        && from.is_none_or(|from| source.as_deref() == Some(from))
+                })
+                .collect();
+            // Cargo names the source when a version has several, unless it is a folder.
+            let package = match named.as_slice() {
+                [(package, _)] => package,
+                several => match several.iter().find(|(_, source)| source.is_none()) {
+                    Some((package, _)) if version.is_some() => package,
+                    _ => continue,
+                },
             };
-            let version = match fields.next() {
-                Some(v) if candidates.contains(v) => v,
-                None if candidates.len() == 1 => candidates.first().unwrap(),
-                _ => continue,
-            };
-            if fields
-                .next()
-                .is_some_and(|src| src.trim_matches(['(', ')']) != REGISTRY)
-            {
-                continue;
-            }
             let key = (
-                p.get("name")
-                    .and_then(Item::as_str)
-                    .ok_or("Bad package")?
-                    .into(),
-                p.get("version")
-                    .and_then(Item::as_str)
-                    .ok_or("Bad version")?
-                    .into(),
+                field(p, "name", "Bad package")?,
+                field(p, "version", "Bad version")?,
                 name.into(),
             );
-            locked.entry(key).or_default().insert(version.into());
+            locked.entry(key).or_default().insert(package.clone());
         }
     }
     Ok(locked)
@@ -245,13 +248,24 @@ pub fn same_line(a: &semver::Version, b: &semver::Version) -> bool {
 
 /// The crates.io versions of `name` in the lockfile.
 pub fn locked(text: &str, name: &str) -> Outcome<Vec<semver::Version>> {
+    packages_named(text, name, |source| source == Some(REGISTRY))
+}
+/// The versions of `name` in the lockfile, from any source.
+pub fn locked_anywhere(text: &str, name: &str) -> Outcome<Vec<semver::Version>> {
+    packages_named(text, name, |_| true)
+}
+fn packages_named(
+    text: &str,
+    name: &str,
+    from: impl Fn(Option<&str>) -> bool,
+) -> Outcome<Vec<semver::Version>> {
     let doc = parse(text)?;
     let packages = doc.get("package").and_then(Item::as_array_of_tables);
     Ok(packages
         .into_iter()
         .flat_map(|packages| packages.iter())
         .filter(|p| {
-            p.get("source").and_then(Item::as_str) == Some(REGISTRY)
+            from(p.get("source").and_then(Item::as_str))
                 && p.get("name").and_then(Item::as_str) == Some(name)
         })
         .filter_map(|p| p.get("version").and_then(Item::as_str))
@@ -417,12 +431,14 @@ impl Workspace {
                     let key = (p.name.clone(), p.version.clone(), d.name.clone());
                     if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
                         // The lockfile lists a member's versions, not the entries that use them.
+                        let listed = found.iter().filter(|p| p.registry);
+                        let listed: BTreeSet<_> = listed.map(|p| p.version.clone()).collect();
                         let fits = |v: &&String| {
                             semver::Version::parse(v).is_ok_and(|v| admits(&d.req, &v))
                         };
-                        versions.extend(found.iter().filter(fits).cloned());
+                        versions.extend(listed.iter().filter(fits).cloned());
                         if versions.is_empty() {
-                            versions.clone_from(found);
+                            versions = listed;
                         }
                     }
                 }
