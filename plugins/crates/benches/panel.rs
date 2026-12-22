@@ -76,6 +76,38 @@ fn project() -> Project {
     Project { files, metadata }
 }
 
+/// `project()` with two members that pin a crate of their own.
+fn pinned() -> Project {
+    let mut project = project();
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    for i in 0..2 {
+        let (_, manifest) = &mut project.files[i + 1];
+        manifest.push_str("pinned = \"=1.0.0\"\n");
+        let package = &mut metadata["packages"][i]["dependencies"];
+        package.as_array_mut().unwrap().push(
+            json!({"name":"pinned","source":REGISTRY,"req":"=1.0.0","features":[],
+                "optional":false,"uses_default_features":true}),
+        );
+        let node = &mut metadata["resolve"]["nodes"][i]["deps"];
+        node.as_array_mut()
+            .unwrap()
+            .push(json!({"pkg":"pinned","dep_kinds":[{"kind":null,"target":null}]}));
+    }
+    metadata["packages"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"id":"pinned","name":"pinned","version":"1.0.0",
+            "manifest_path":"/registry/pinned/Cargo.toml","source":REGISTRY,"dependencies":[]}));
+    let nodes = metadata["resolve"]["nodes"].as_array_mut().unwrap();
+    nodes.push(json!({"id":"pinned","deps":[]}));
+    let (_, lock) = project.files.last_mut().unwrap();
+    lock.push_str(&format!(
+        "[[package]]\nname = \"pinned\"\nversion = \"1.0.0\"\nsource = \"{REGISTRY}\"\n"
+    ));
+    project.metadata = metadata.to_string();
+    project
+}
+
 fn host(project: &Project) -> MockHost {
     let host =
         MockHost::install().with_capabilities(&["project.read", "process:cargo", "project.write"]);
@@ -190,10 +222,10 @@ fn apply(host: &MockHost, panel: &mut Panel, plan: &Value) -> Value {
     send(host, panel, &json!({"op":"apply","token":plan["token"]}))
 }
 
-fn planned(project: &Project) -> (MockHost, Panel, Value) {
+fn planned(project: &Project, message: &Value) -> (MockHost, Panel, Value) {
     let host = host(project);
     let mut panel = Panel::default();
-    let plan = send(&host, &mut panel, &update());
+    let plan = send(&host, &mut panel, message);
     (host, panel, plan)
 }
 
@@ -206,7 +238,7 @@ fn apply_and_undo(c: &mut Criterion) {
     ));
     c.bench_function("apply and undo", |bencher| {
         bencher.iter_batched(
-            || planned(&project),
+            || planned(&project, &update()),
             |(host, mut panel, plan)| {
                 let applied = apply(&host, &mut panel, &plan);
                 assert!(applied["error"].is_null(), "{applied}");
@@ -220,12 +252,36 @@ fn apply_and_undo(c: &mut Criterion) {
     });
 }
 
+/// One `cargo add` for each pin, then the lock step. The mock cannot change a
+/// file while a command runs, so neither command fails here.
+fn update_two_pins(c: &mut Criterion) {
+    let project = pinned();
+    let message = json!({"op":"preview","action":"upgrade","name":"pinned","version":"1.1.0",
+        "members":["member00","member01"],"kind":"normal"});
+    c.bench_function("update two pins", |bencher| {
+        bencher.iter_batched(
+            || planned(&project, &message),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(applied["error"].is_null(), "{applied}");
+                let runs = host.process_runs();
+                let changes = runs.iter().filter(|run| {
+                    run.args[0] != "metadata" && !run.args.iter().any(|a| a == "--dry-run")
+                });
+                assert_eq!(changes.count(), 3);
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Nothing resolves the new line, so the apply fails and restores the manifest.
 fn failed_apply(c: &mut Criterion) {
     let project = project();
     c.bench_function("failed apply", |bencher| {
         bencher.iter_batched(
-            || planned(&project),
+            || planned(&project, &update()),
             |(host, mut panel, plan)| {
                 let applied = apply(&host, &mut panel, &plan);
                 assert!(
@@ -246,6 +302,7 @@ criterion_group!(
     preview_removal,
     preview_update,
     apply_and_undo,
+    update_two_pins,
     failed_apply
 );
 criterion_main!(benches);

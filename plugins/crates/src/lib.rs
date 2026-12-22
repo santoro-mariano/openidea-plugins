@@ -128,21 +128,45 @@ fn explain(error: Error) -> String {
     }
 }
 
-fn cargo(project: &host::Project, args: &[String]) -> Outcome<openidea_plugin::ProcessOutput> {
+/// How a Cargo command failed, with what to tell the user.
+enum Failure {
+    /// Cargo ran to its end and returned an exit code other than zero.
+    Code(String),
+    /// Cargo ended without an exit code.
+    NoStatus(String),
+    /// The host could not run Cargo, or stopped it.
+    Host(String),
+}
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        let (Failure::Code(reason) | Failure::NoStatus(reason) | Failure::Host(reason)) = failure;
+        reason
+    }
+}
+
+fn cargo(
+    project: &host::Project,
+    args: &[String],
+) -> Result<openidea_plugin::ProcessOutput, Failure> {
     let cmd = host::Command::new("cargo").args(args.iter().cloned());
     #[cfg(test)]
     tests::sync_out();
-    let out = host::run_captured(&cmd, Some(project), None, None).map_err(explain)?;
+    let out = host::run_captured(&cmd, Some(project), None, None);
     #[cfg(test)]
     tests::sync_in(args);
-    if out.status != Some(0) {
-        return Err(if out.stderr.is_empty() {
-            "Cargo failed.".into()
-        } else {
-            out.stderr.chars().take(8000).collect()
-        });
+    let out = out.map_err(|e| Failure::Host(explain(e)))?;
+    if out.status == Some(0) {
+        return Ok(out);
     }
-    Ok(out)
+    let reason = if out.stderr.is_empty() {
+        "Cargo failed.".into()
+    } else {
+        out.stderr.chars().take(8000).collect()
+    };
+    Err(match out.status {
+        Some(_) => Failure::Code(reason),
+        None => Failure::NoStatus(reason),
+    })
 }
 
 fn words(args: &[&str]) -> Vec<String> {

@@ -71,6 +71,8 @@ struct Setup {
     shared: &'static str,
     a: &'static str,
     b: &'static str,
+    /// A third member, when not empty.
+    c: &'static str,
     lock: &'static str,
     /// One package `a` at the root, without `[workspace]`.
     single: bool,
@@ -83,6 +85,7 @@ impl Default for Setup {
             shared: "",
             a: "",
             b: "",
+            c: "",
             lock: "1.0.0",
             single: false,
             mock_lock: true,
@@ -92,7 +95,7 @@ impl Default for Setup {
 }
 
 impl Setup {
-    /// A workspace with members `a` and `b`, its 1.x `sample` locked at `lock`.
+    /// A workspace with members `a`, `b` and maybe `c`, its 1.x `sample` locked at `lock`.
     fn build(self) -> Fixture {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let target = manifest_dir.join("../../target");
@@ -125,14 +128,18 @@ impl Setup {
         let mut files = vec![];
         let mut packages = vec![("a", ROOT, self.a)];
         if !self.single {
+            let third = if self.c.is_empty() { "" } else { ", 'c'" };
             files.push((
                 ROOT,
                 format!(
-                    "[workspace]\nmembers = ['a', 'b']\nresolver = '3'\n[workspace.dependencies]\n{}",
+                    "[workspace]\nmembers = ['a', 'b'{third}]\nresolver = '3'\n[workspace.dependencies]\n{}",
                     self.shared
                 ),
             ));
             packages = vec![("a", "a/Cargo.toml", self.a), ("b", "b/Cargo.toml", self.b)];
+            if !self.c.is_empty() {
+                packages.push(("c", "c/Cargo.toml", self.c));
+            }
         }
         for (name, path, dependencies) in packages {
             let folder = dir.join(path).parent().unwrap().join("src");
@@ -223,6 +230,21 @@ impl Fixture {
         let text = disk(&self.host, path);
         self.host.open_editor(path, "toml", &text, &[]);
     }
+    /// Lets `cargo add` for `member` do its work and then ends it with `outcome`.
+    fn stop_add_for(
+        &self,
+        member: &'static str,
+        outcome: impl Fn() -> Result<ProcessOutput, Error> + 'static,
+    ) {
+        let dir = self.disk.dir.clone();
+        self.host.on_process("cargo", move |args, _| {
+            let out = real(&dir, args);
+            if args[0] == "add" && changes_files(args) && args.last().unwrap() == member {
+                return outcome();
+            }
+            Ok(out)
+        });
+    }
     fn after(&self, hook: impl Fn(&MockHost, &[String]) + 'static) {
         *self.disk.after.borrow_mut() = Box::new(hook);
     }
@@ -230,14 +252,46 @@ impl Fixture {
         let paths = self.disk.paths.iter();
         paths.map(|path| disk(&self.host, path)).collect()
     }
+    /// Runs the previewed commands for real only, so a refusal shows on apply.
+    fn skip_dry_runs(&self) {
+        let dir = self.disk.dir.clone();
+        self.host.on_process("cargo", move |args, _| {
+            if changes_files(args) {
+                return Ok(real(&dir, args));
+            }
+            Ok(ProcessOutput {
+                status: Some(0),
+                stdout: String::new(),
+                stderr: String::new(),
+            })
+        });
+    }
+    /// The members `cargo add` ran for, dry runs aside.
+    fn added(&self) -> Vec<String> {
+        let runs = self.host.process_runs();
+        let adds = runs
+            .iter()
+            .filter(|run| run.args[0] == "add" && changes_files(&run.args));
+        adds.map(|run| run.args.last().unwrap().clone()).collect()
+    }
+    /// The requirement of `name` in one section of a manifest.
+    fn requirement(&self, path: &str, section: &str, name: &str) -> String {
+        let doc = workspace::parse(&disk(&self.host, path)).unwrap();
+        let entry = &doc[section][name];
+        let version = entry.as_str().or_else(|| entry["version"].as_str());
+        version.unwrap().to_owned()
+    }
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
+        self.versions("sample")
+    }
+    fn versions(&self, name: &str) -> Vec<String> {
         let lock = workspace::parse(&disk(&self.host, LOCK)).unwrap();
         lock["package"]
             .as_array_of_tables()
             .unwrap()
             .iter()
-            .filter(|p| p["name"].as_str() == Some("sample"))
+            .filter(|p| p["name"].as_str() == Some(name))
             .map(|p| p["version"].as_str().unwrap().to_owned())
             .collect()
     }
@@ -632,6 +686,194 @@ fn real_cargo_failed_removal_restores_the_declaration() {
     assert_eq!(error(&result), "failed late");
     assert_eq!(f.files(), before);
     assert_eq!(loads(&f), Ok(1));
+}
+
+const PIN: &str = "sample = '=1.0.0'\n";
+
+#[test]
+fn real_cargo_finishes_an_update_of_several_requirements() {
+    // Each first `cargo add` cannot resolve while another member has its old requirement.
+    let two = |a, b| Setup {
+        a,
+        b,
+        ..Setup::default()
+    };
+    let newer = |a, b| Setup {
+        lock: "1.1.0",
+        ..two(a, b)
+    };
+    let both: &[&str] = &["a", "b"];
+    let all: &[&str] = &["a", "b", "c"];
+    let range = "sample = '>=1.0, <1.1'\n";
+    let early = "early = '1.0'\n";
+    let mut pre = member("upgrade", both, "1.2.0-beta.1");
+    pre["name"] = json!("early");
+    let mut flags = member("upgrade", both, "1.1.0");
+    flags["features"] = json!(["extra"]);
+    flags["defaults"] = json!(false);
+    for (case, setup, msg, requirements) in [
+        (
+            "exact",
+            two(PIN, PIN),
+            member("upgrade", both, "1.1.0"),
+            vec!["=1.1.0", "=1.1.0"],
+        ),
+        (
+            "exact, update",
+            two(PIN, PIN),
+            member("update", both, "1.1.0"),
+            vec!["=1.1.0", "=1.1.0"],
+        ),
+        (
+            "tilde",
+            two("sample = '~1.0.0'\n", "sample = '~1.0.0'\n"),
+            member("upgrade", both, "1.1.0"),
+            vec!["~1.1.0", "~1.1.0"],
+        ),
+        (
+            "exact beside plain, older",
+            newer("sample = '=1.1.0'\n", "sample = '1.1'\n"),
+            member("upgrade", both, "1.0.0"),
+            vec!["=1.0.0", "1.0.0"],
+        ),
+        (
+            "range",
+            two(range, range),
+            member("upgrade", both, "1.1.0"),
+            vec!["1.1.0", "1.1.0"],
+        ),
+        (
+            "pre-release",
+            two(early, early),
+            pre,
+            vec!["1.2.0-beta.1", "1.2.0-beta.1"],
+        ),
+        ("features", two(PIN, PIN), flags, vec!["=1.1.0", "=1.1.0"]),
+        (
+            "three",
+            Setup {
+                c: PIN,
+                ..two(PIN, PIN)
+            },
+            member("upgrade", all, "1.1.0"),
+            vec!["=1.1.0", "=1.1.0", "=1.1.0"],
+        ),
+        (
+            // `b` keeps its text, so its own run proves nothing while the others are pinned.
+            "one holds the requirement",
+            Setup {
+                c: "sample = '=1.1.0'\n",
+                ..newer("sample = '=1.1.0'\n", "sample = '1.0.0'\n")
+            },
+            member("upgrade", all, "1.0.0"),
+            vec!["=1.0.0", "1.0.0", "=1.0.0"],
+        ),
+        (
+            "without project.write",
+            Setup {
+                write: false,
+                ..two(PIN, PIN)
+            },
+            member("upgrade", both, "1.1.0"),
+            vec!["=1.1.0", "=1.1.0"],
+        ),
+    ] {
+        let mut f = setup.build();
+        let name = msg["name"].as_str().unwrap().to_owned();
+        let version = msg["version"].as_str().unwrap().to_owned();
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert!(
+            !result["diff"].as_str().unwrap().contains("error:"),
+            "{case}: {result}"
+        );
+        for (member, expected) in ["a", "b", "c"].iter().zip(requirements) {
+            let path = format!("{member}/Cargo.toml");
+            let found = f.requirement(&path, "dependencies", &name);
+            assert_eq!(found, expected, "{case}: {path}");
+            if case == "features" {
+                let text = disk(&f.host, &path);
+                assert!(text.contains("default-features = false"), "{text}");
+                assert!(text.contains("\"extra\""), "{text}");
+            }
+        }
+        assert_eq!(f.versions(&name), [version], "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_stops_at_a_failure_that_no_later_step_repairs() {
+    type Break = fn(&Fixture);
+    let mut unknown_feature = member("upgrade", &["a", "b"], "1.1.0");
+    unknown_feature["features"] = json!(["nope"]);
+    let pins = member("upgrade", &["a", "b"], "1.1.0");
+    let cases: Vec<(&str, Value, Break, &str, &[&str])> = vec![
+        (
+            "unknown version",
+            member("upgrade", &["a", "b"], "1.9.9"),
+            |f| f.skip_dry_runs(),
+            "1.9.9",
+            &["a"],
+        ),
+        (
+            "the last command writes nothing",
+            pins.clone(),
+            |f| f.fail_add_for("b"),
+            "the second add failed",
+            &["a", "b"],
+        ),
+        (
+            "unknown feature",
+            unknown_feature,
+            |f| f.skip_dry_runs(),
+            "nope",
+            &["a"],
+        ),
+        (
+            "out of time",
+            pins.clone(),
+            |f| f.stop_add_for("a", || Err(Error::Failed("out of time".into()))),
+            "out of time",
+            &["a"],
+        ),
+        (
+            "out of time after another wrote",
+            pins.clone(),
+            |f| f.stop_add_for("b", || Err(Error::Failed("out of time".into()))),
+            "out of time",
+            &["a", "b"],
+        ),
+        (
+            "no exit code",
+            pins,
+            |f| {
+                f.stop_add_for("a", || {
+                    Ok(ProcessOutput {
+                        status: None,
+                        stdout: String::new(),
+                        stderr: "killed".into(),
+                    })
+                })
+            },
+            "killed",
+            &["a"],
+        ),
+    ];
+    for (case, msg, arrange, text, ran) in cases {
+        let mut f = Setup {
+            a: PIN,
+            b: PIN,
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        arrange(&f);
+        let result = f.change(msg);
+        assert!(error(&result).contains(text), "{case}: {result}");
+        assert_eq!(f.added(), ran, "{case}");
+        assert_eq!(f.files(), before, "{case}");
+        assert_eq!(result["unchanged"], true, "{case}");
+    }
 }
 
 #[test]

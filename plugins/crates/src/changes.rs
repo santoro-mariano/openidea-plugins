@@ -37,6 +37,13 @@ struct Effect {
     /// The members that get the crate.
     gains: BTreeSet<String>,
 }
+/// A `cargo add` that gives one entry its new requirement.
+struct Add {
+    manifest: String,
+    cmd: Vec<String>,
+    /// The entry has this requirement already, so the command may write nothing.
+    holds: bool,
+}
 /// A dependency entry the change writes or moves.
 struct Entry {
     /// The member that holds it, or `None` for the workspace declaration.
@@ -465,6 +472,7 @@ impl Plan {
             self.effect = Some(effect);
             return Ok(());
         }
+        let mut adds = vec![];
         for member in &r.members {
             let mut matches = refs
                 .iter()
@@ -522,14 +530,24 @@ impl Plan {
                 cmd.push(format!("--{}", r.kind));
             }
             cmd.extend(words(&["-p", member]));
-            let mut manifests = vec![info.members[member].clone()];
+            let manifest = info.members[member].clone();
             if action == "remove" {
                 // Cargo also drops a root declaration that no member inherits any more.
-                manifests.push(ROOT.into());
+                self.writes
+                    .insert(self.commands.len(), vec![manifest, ROOT.into()]);
+                self.commands.push(cmd);
+            } else {
+                let holds = existing.is_some_and(|d| {
+                    same_requirement(&d.req, &format!("{}{version}", operator(&d.req)))
+                });
+                adds.push(Add {
+                    manifest,
+                    cmd,
+                    holds,
+                });
             }
-            self.writes.insert(self.commands.len(), manifests);
-            self.commands.push(cmd);
         }
+        self.add_all(adds);
         if action == "upgrade" {
             self.lock_later(name, version)?;
         }
@@ -626,6 +644,7 @@ impl Plan {
     ) -> Outcome<()> {
         let (name, version) = (r.name.as_str(), r.version.as_str());
         let mut installed = BTreeSet::new();
+        let mut adds = vec![];
         for member in &r.members {
             for dep in refs
                 .iter()
@@ -650,12 +669,15 @@ impl Plan {
                     cmd.push(format!("--{}", r.kind));
                 }
                 cmd.extend(words(&["-p", member]));
-                self.writes
-                    .insert(self.commands.len(), vec![info.members[member].clone()]);
-                self.commands.push(cmd);
+                adds.push(Add {
+                    manifest: info.members[member].clone(),
+                    cmd,
+                    holds: false,
+                });
             }
         }
-        if !self.writes.is_empty() {
+        if !adds.is_empty() {
+            self.add_all(adds);
             return self.lock_later(name, version);
         }
         for from in installed {
@@ -667,6 +689,15 @@ impl Plan {
             self.commands.push(precise(&spec, version));
         }
         Ok(())
+    }
+    /// Queues the commands. One that may write nothing runs first, while the old
+    /// requirements still resolve: after another it could fail and prove nothing.
+    fn add_all(&mut self, mut adds: Vec<Add>) {
+        adds.sort_by_key(|add| !add.holds);
+        for add in adds {
+            self.writes.insert(self.commands.len(), vec![add.manifest]);
+            self.commands.push(add.cmd);
+        }
     }
     fn lock_later(&mut self, name: &str, version: &str) -> Outcome<()> {
         let version = semver::Version::parse(version).map_err(|_| "Invalid version")?;
@@ -727,7 +758,16 @@ impl Plan {
                         .flatten()
                         .map(String::as_str),
                 );
-                output.push_str(&run(project, cmd, task)?);
+                let step = self
+                    .unfinished(place)
+                    .map(|path| (path, disk_text(project, path)));
+                match (run(project, cmd, task), step) {
+                    (Ok(text), _) => output.push_str(&text),
+                    // It wrote its requirement; the ones still to come may block it.
+                    (Err(Failure::Code(_)), Some((path, Ok(before))))
+                        if disk_text(project, path).is_ok_and(|now| now != before) => {}
+                    (Err(failure), _) => return Err(failure.into()),
+                }
             }
             if let Some((name, version)) = &self.precise {
                 let lock = disk_text(project, LOCK)?;
@@ -782,6 +822,19 @@ impl Plan {
         };
         let changes: String = changes.chars().take(60000).collect();
         Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo,"unchanged":unchanged}))
+    }
+    /// The manifest of a `cargo add` that may fail to resolve, because a later
+    /// one still has to change its own requirement of the same crate.
+    fn unfinished(&self, place: usize) -> Option<&String> {
+        let is_add = |cmd: &Vec<String>| cmd[0] == "add";
+        // Without a version to lock, no new requirement is on its way.
+        if self.precise.is_none()
+            || !is_add(&self.commands[place])
+            || !self.commands[place + 1..].iter().any(is_add)
+        {
+            return None;
+        }
+        self.writes.get(&place)?.first()
     }
     /// Keeps what this apply changed, for one Undo.
     fn keep(&self, after: &Files) -> String {
@@ -883,6 +936,11 @@ fn new_requirement(requirement: &str, version: &str) -> Outcome<Option<String>> 
     Ok((!accepted.matches(&parsed)).then(|| format!("{}{version}", operator(requirement))))
 }
 
+fn same_requirement(a: &str, b: &str) -> bool {
+    let parse = semver::VersionReq::parse;
+    matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a == b)
+}
+
 /// The pin a rewritten requirement keeps: `=` or `~`, and nothing for the rest.
 fn operator(requirement: &str) -> &'static str {
     match requirement.trim_start().chars().next() {
@@ -936,7 +994,7 @@ fn precise(spec: &str, version: &str) -> Vec<String> {
     words(&["update", "-p", spec, "--precise", version])
 }
 
-fn run(project: &host::Project, cmd: &[String], task: &host::Task) -> Outcome<String> {
+fn run(project: &host::Project, cmd: &[String], task: &host::Task) -> Result<String, Failure> {
     task.report(0, None, Some(&format!("cargo {}", cmd.join(" "))));
     Ok(cargo(project, cmd)?.stderr)
 }
