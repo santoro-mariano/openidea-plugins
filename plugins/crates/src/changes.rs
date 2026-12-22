@@ -1339,15 +1339,23 @@ impl Plan {
         let name = &self.name;
         let left = change.versions_left();
         let mut moved = BTreeSet::new();
-        for entry in self.uses.iter().filter(|u| u.promised) {
+        let promised: Vec<_> = self.uses.iter().filter(|u| u.promised).collect();
+        if promised.is_empty() {
+            return Ok(());
+        }
+        // Only a command that runs here changes it in the meantime.
+        let read = || {
+            let lock = parse(&disk_text(project, LOCK)?)?;
+            Ok::<_, String>((locked_versions(&lock)?, lock))
+        };
+        let (mut versions, mut lock) = read()?;
+        for entry in promised {
             loop {
-                let lock = disk_text(project, LOCK)?;
-                let found = entry.found(name, &locked_versions(&lock)?);
+                let found = entry.found(name, &versions);
                 if self.has_version(entry, &found, &new) {
                     break;
                 }
-                let doc = parse(&lock)?;
-                let crates_io = locked(&doc, name);
+                let crates_io = locked(&lock, name);
                 let from = found.iter().find(|v| {
                     **v != new
                         && (same_line(v, &new) || left.contains(v))
@@ -1355,14 +1363,15 @@ impl Plan {
                         && !moved.contains(*v)
                 });
                 if let Some(from) = from {
-                    let spec = package_spec(Some(&doc), name, &from.to_string());
+                    let spec = package_spec(Some(&lock), name, &from.to_string());
                     let cmd = precise(&spec, &new.to_string());
                     output.push_str(&run(project, &cmd, task)?);
                     moved.insert(from.clone());
+                    (versions, lock) = read()?;
                     continue;
                 }
                 return Err(
-                    if !locked_anywhere(&doc, name)
+                    if !locked_anywhere(&lock, name)
                         .iter()
                         .any(|v| same_line(v, &new))
                     {
@@ -1944,7 +1953,7 @@ mod tests {
 
     #[test]
     fn a_version_of_another_section_is_not_enough() {
-        let lock = locked_versions(
+        let lock = parse(
             &["1.1.0", "2.0.0"]
                 .map(|v| {
                     format!("[[package]]\nname = 'sample'\nversion = '{v}'\nsource = 'registry+https://github.com/rust-lang/crates.io-index'\n")
@@ -1954,6 +1963,7 @@ mod tests {
                 .collect::<String>(),
         )
         .unwrap();
+        let lock = locked_versions(&lock).unwrap();
         for (requirement, member, other, version, expected) in [
             (">=1, <3", "a", "^1", "2.0.0", true),
             (">=1, <3", "a", "^1", "1.1.0", false),

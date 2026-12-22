@@ -166,10 +166,9 @@ pub struct Locked {
 pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<Locked>>;
 /// The versions the lockfile lists for each member, by the member's name and
 /// version and the crate's name.
-pub fn locked_versions(text: &str) -> Outcome<LockedVersions> {
+pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
     let mut locked = LockedVersions::new();
-    let doc = parse(text)?;
-    let Some(packages) = doc.get("package").and_then(Item::as_array_of_tables) else {
+    let Some(packages) = lock.get("package").and_then(Item::as_array_of_tables) else {
         return Ok(locked);
     };
     let field = |p: &toml_edit::Table, key, missing: &str| {
@@ -430,7 +429,7 @@ impl Workspace {
                     && let Some(lock) = files.get(LOCK)
                 {
                     if locked.is_none() {
-                        locked = Some(locked_versions(lock)?);
+                        locked = Some(locked_versions(&parse(lock)?)?);
                     }
                     let key = (p.name.clone(), p.version.clone(), d.name.clone());
                     if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
