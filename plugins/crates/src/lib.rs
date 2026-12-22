@@ -4,10 +4,16 @@ use openidea_plugin::{
 };
 
 pub struct Panel {
-    pending: Option<changes::Plan>,
+    pending: Option<Pending>,
     sequence: u64,
     /// The token the review dialog confirmed.
     confirmed: Option<String>,
+}
+
+/// The previewed change and the reply that describes it, for the review dialog.
+struct Pending {
+    plan: changes::Plan,
+    review: Value,
 }
 
 impl Default for Panel {
@@ -48,7 +54,14 @@ impl Views for Panel {
             }
             if let ViewEvent::Message(message) = event {
                 if message == "review:ready" {
-                    return host::post_view_message("crates", &message);
+                    let root = ctx.project().and_then(|project| project.root().ok());
+                    let review = self
+                        .pending
+                        .as_ref()
+                        .filter(|pending| root.is_some_and(|root| pending.plan.is_for(&root)))
+                        .map_or(&Value::Null, |pending| &pending.review);
+                    return host::post_view_message(view, &format!("review:data:{review}"))
+                        .or_else(|_| host::post_view_message("crates", "review:error"));
                 }
                 if let Some(token) = message.strip_prefix("review:apply:")
                     && message.len() <= 64
@@ -64,10 +77,6 @@ impl Views for Panel {
             if view == "crates" && request.starts_with("review:") {
                 if request == "review:open" {
                     return host::reveal_view("cargo-review")
-                        .or_else(|_| host::post_view_message(view, "review:error"));
-                }
-                if request.starts_with("review:data:") {
-                    return host::post_view_message("cargo-review", &request)
                         .or_else(|_| host::post_view_message(view, "review:error"));
                 }
                 return Ok(());
@@ -224,8 +233,9 @@ impl Panel {
                 self.sequence = self.sequence.wrapping_add(1);
                 match changes::preview(&project, msg, self.sequence) {
                     Ok((plan, review)) => {
-                        self.pending = Some(plan);
-                        review
+                        let reply = review.clone();
+                        self.pending = Some(Pending { plan, review });
+                        reply
                     }
                     // Still refused: the flag lets the page ask for the workspace change.
                     Err(e) if e == changes::SHARED_REQUIREMENT => {
@@ -236,7 +246,7 @@ impl Panel {
             }
             "apply" => {
                 let confirmed = self.confirmed.take();
-                let plan = self.pending.take().ok_or(changes::EXPIRED)?;
+                let Pending { plan, .. } = self.pending.take().ok_or(changes::EXPIRED)?;
                 let task = host::begin_task("Apply Cargo changes", false);
                 plan.apply(&project, &msg["token"], confirmed.as_deref(), &task)?
             }

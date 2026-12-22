@@ -295,17 +295,13 @@ test("workspace removal previews the selected key and waits for confirmation", (
   });
   assert.equal(sent[1], "review:open");
   ctx.reviewMessage("review:ready");
-  assert.equal(
-    JSON.parse(sent[2].slice("review:data:".length)).confirmation,
-    "Remove from workspace",
-  );
   ctx.reviewMessage("review:apply:old");
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 2);
   ctx.reviewMessage("review:apply:preview-id");
   ctx.reviewMessage("review:closed");
-  assert.equal(sent.length, 4);
-  assert.equal(sent[3].op, "apply");
-  assert.equal(sent[3].token, "preview-id");
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].op, "apply");
+  assert.equal(sent[2].token, "preview-id");
 });
 
 test("closing a review cancels once and ignores late confirmations", () => {

@@ -62,13 +62,13 @@
       const old = S.ws[r.key || r.name]?.v;
       const quick = !["remove", "updateAll", "membership"].includes(r.action) && (!r.version || !old || line(old) === line(r.version)); // The plugin refuses a member change past a shared requirement.
       if (r.action === "update" && r.destination === "member" && r.version && line(old) !== line(r.version)) return { error: "Change this shared requirement in the workspace Cargo.toml.", sharedRequirement: true };
-      if (window.FAIL) { window.FAIL = 0; throw Error("Cargo could not resolve the update."); } const n = change(r), d = diff(S, n); plan = { n, d }; const members = mem.filter((m) => S.m[m][r.name] === 1); return { quick, moves: "", token: String(++seq), title: { remove: "Remove ", updateAll: "Update workspace lockfile", membership: "Change members for " }[r.action] === "Update workspace lockfile" ? "Update workspace lockfile" : ({ remove: "Remove ", membership: "Change members for " }[r.action] || "Update ") + r.name + (r.action === "remove" ? "?" : r.version ? " · " + r.version : ""), summary: r.action === "update" && r.destination === "root" ? "Update Cargo.lock for " + members.join(", ") : r.action === "remove" && r.destination === "root" ? "Removes the shared declaration and inherited uses in " + members.length + " members." : "", inheritors: r.action === "remove" && r.destination === "root" ? members : [], confirmation: r.action === "remove" && r.destination === "root" ? "Remove from workspace" : null, files: d.files, preview: d.text + "$ cargo tree --workspace --depth 0" }; },
+      if (window.FAIL) { window.FAIL = 0; throw Error("Cargo could not resolve the update."); } const n = change(r), d = diff(S, n); plan = { n, d }; const members = mem.filter((m) => S.m[m][r.name] === 1); return plan.review = { quick, moves: "", token: String(++seq), title: { remove: "Remove ", updateAll: "Update workspace lockfile", membership: "Change members for " }[r.action] === "Update workspace lockfile" ? "Update workspace lockfile" : ({ remove: "Remove ", membership: "Change members for " }[r.action] || "Update ") + r.name + (r.action === "remove" ? "?" : r.version ? " · " + r.version : ""), summary: r.action === "update" && r.destination === "root" ? "Update Cargo.lock for " + members.join(", ") : r.action === "remove" && r.destination === "root" ? "Removes the shared declaration and inherited uses in " + members.length + " members." : "", inheritors: r.action === "remove" && r.destination === "root" ? members : [], confirmation: r.action === "remove" && r.destination === "root" ? "Remove from workspace" : null, files: d.files, preview: d.text + "$ cargo tree --workspace --depth 0" }; },
     apply: () => { past.push(S); S = plan.n; return { diff: plan.d.text || "Cargo.lock updated", error: null, moves: "", undo: "" }; },
-    undo: () => { if (past.length) S = past.pop(); return { diff: "Restored", undone: true }; }, cancel: () => ({}),
+    undo: () => { if (past.length) S = past.pop(); return { diff: "Restored", undone: true }; }, cancel: () => { plan = null; return {}; },
   };
   let dialog;
   const close = () => { if (!dialog) return; dialog.remove(); dialog = null; send("review:closed"); };
-  addEventListener("message", ({ data }) => { if (typeof data !== "string") return; if (data === "dialog:close") return close(); if (!data.startsWith("review:")) return; send(data); if (data.startsWith("review:apply:")) close(); });
+  addEventListener("message", ({ data }) => { if (typeof data !== "string") return; if (data === "dialog:close") return close(); if (!data.startsWith("review:")) return; if (data === "review:ready") return dialog?.contentWindow.postMessage("review:data:" + JSON.stringify(plan?.review ?? null), "*"); send(data); if (data.startsWith("review:apply:")) close(); });
   window.openidea = { onMessage: (c) => cbs.push(c), postMessage(m) {
     if (m === "review:open") {
       dialog = document.createElement("iframe");
@@ -77,7 +77,6 @@
       dialog.style = "position:fixed;inset:0;margin:auto;width:96vw;height:96vh;z-index:9";
       return void document.body.append(dialog);
     }
-    if (m.startsWith("review:data:")) return dialog?.contentWindow.postMessage(m, "*");
     if (m[0] !== "{") return; const r = JSON.parse(m); window.LAST = r;
     let reply; try { reply = ops[r.op](r); } catch (error) { return send("!" + error.message, 15); }
     send(">" + JSON.stringify(reply) + "\n" + '{"done":true}\n', r.op === "search" ? 120 : 15);

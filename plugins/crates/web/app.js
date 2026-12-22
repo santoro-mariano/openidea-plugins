@@ -412,10 +412,6 @@ $("primary").onclick = () => preview(false);
 $("remove").onclick = () => preview(true);
 function reviewMessage(message) {
   if (!review) return;
-  if (message === "review:ready") {
-    openidea.postMessage("review:data:" + JSON.stringify(review));
-    return;
-  }
   const token = review.token;
   const apply = message === "review:apply:" + token;
   if (!apply && message !== "review:closed" && message !== "review:error")

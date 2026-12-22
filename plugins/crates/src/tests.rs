@@ -27,14 +27,62 @@ fn app_review_routes_only_dialog_events() {
     assert_eq!(
         host.view_messages(),
         [
-            ("crates".into(), "review:ready".into()),
-            ("cargo-review".into(), "review:data:{}".into()),
+            ("cargo-review".into(), "review:data:null".into()),
             ("crates".into(), "review:apply:abc".into()),
             ("cargo-review".into(), "review:close".into()),
             ("crates".into(), "review:closed".into()),
         ]
     );
     assert!(panel.pending.is_none());
+}
+
+/// What the plugin posts when the review dialog has loaded.
+fn dialog_data(h: &MockHost, p: &mut Panel) -> Value {
+    let before = h.view_messages().len();
+    p.handle(
+        "cargo-review",
+        ViewEvent::Message("review:ready".into()),
+        &h.invocation(),
+    )
+    .unwrap();
+    let messages = h.view_messages();
+    assert_eq!(messages.len(), before + 1, "{messages:?}");
+    let (view, message) = messages.last().unwrap();
+    assert_eq!(view, "cargo-review");
+    serde_json::from_str(message.strip_prefix("review:data:").unwrap()).unwrap()
+}
+
+#[test]
+fn the_dialog_shows_the_plan_that_apply_will_run() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), plan);
+    // The page cannot send the dialog another text.
+    let sent = h.view_messages().len();
+    let other = ViewEvent::Message(r#"review:data:{"summary":"other"}"#.into());
+    p.handle("crates", other, &h.invocation()).unwrap();
+    assert_eq!(h.view_messages().len(), sent);
+
+    // A dialog of another project, then this one again.
+    h.set_project_root(Some("/other"));
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    h.set_project_root(None);
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    h.set_project_root(Some("/project"));
+    assert_eq!(dialog_data(&h, &mut p), plan);
+
+    let next = preview(&h, &mut p, membership(json!({"b":true}))).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), next);
+    call(&h, &mut p, json!({"op":"cancel"})).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    apply(&h, &mut p, &plan).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    // A refused preview drops the one before.
+    preview(&h, &mut p, membership(json!({"a":false}))).unwrap_err();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
 }
 
 #[test]

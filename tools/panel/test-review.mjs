@@ -126,6 +126,10 @@ test("the dialog requests its preview and waits for the IDE before closing on ap
   assert.equal(sent.at(-1), "review:apply:123");
   receive("review:close");
   assert.equal(sent.at(-1), "close");
+  fields.apply.disabled = false;
+  receive("review:data:null");
+  assert.equal(fields.title.textContent, "Preview unavailable");
+  assert.equal(fields.apply.disabled, true);
 });
 
 test("TOML highlighting preserves manifest text and quoted comment markers", () => {

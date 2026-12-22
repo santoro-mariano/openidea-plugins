@@ -268,6 +268,9 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
 }
 
 impl Plan {
+    pub fn is_for(&self, root: &str) -> bool {
+        self.root == root
+    }
     fn edit(
         &mut self,
         info: &Workspace,
