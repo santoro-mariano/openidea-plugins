@@ -72,6 +72,8 @@ struct Setup {
     a: &'static str,
     b: &'static str,
     lock: &'static str,
+    /// One package `a` at the root, without `[workspace]`.
+    single: bool,
     mock_lock: bool,
     write: bool,
 }
@@ -82,6 +84,7 @@ impl Default for Setup {
             a: "",
             b: "",
             lock: "1.0.0",
+            single: false,
             mock_lock: true,
             write: true,
         }
@@ -94,10 +97,15 @@ impl Setup {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let target = manifest_dir.join("../../target");
         fs::create_dir_all(&target).unwrap();
-        let tmp = tempfile::Builder::new()
-            .prefix("crates ")
-            .tempdir_in(target)
-            .unwrap();
+        let mut folder = tempfile::Builder::new();
+        folder.prefix("crates ");
+        // Below `target`, Cargo would look for a single crate in this repository's workspace.
+        let tmp = if self.single {
+            folder.tempdir()
+        } else {
+            folder.tempdir_in(target)
+        }
+        .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         let mut capabilities = vec!["project.read", "process:cargo"];
         if self.write {
@@ -114,18 +122,22 @@ impl Setup {
             ),
         )
         .unwrap();
-        let mut files = vec![(
-            ROOT,
-            format!(
-                "[workspace]\nmembers = ['a', 'b']\nresolver = '3'\n[workspace.dependencies]\n{}",
-                self.shared
-            ),
-        )];
-        for (name, path, dependencies) in
-            [("a", "a/Cargo.toml", self.a), ("b", "b/Cargo.toml", self.b)]
-        {
-            fs::create_dir_all(dir.join(name).join("src")).unwrap();
-            fs::write(dir.join(name).join("src/lib.rs"), "").unwrap();
+        let mut files = vec![];
+        let mut packages = vec![("a", ROOT, self.a)];
+        if !self.single {
+            files.push((
+                ROOT,
+                format!(
+                    "[workspace]\nmembers = ['a', 'b']\nresolver = '3'\n[workspace.dependencies]\n{}",
+                    self.shared
+                ),
+            ));
+            packages = vec![("a", "a/Cargo.toml", self.a), ("b", "b/Cargo.toml", self.b)];
+        }
+        for (name, path, dependencies) in packages {
+            let folder = dir.join(path).parent().unwrap().join("src");
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(folder.join("lib.rs"), "").unwrap();
             files.push((
                 path,
                 format!(
@@ -148,7 +160,7 @@ impl Setup {
         {
             run(&["update", "-p", "sample@1.2.0", "--precise", self.lock]);
         }
-        let mut paths = vec![ROOT, "a/Cargo.toml", "b/Cargo.toml"];
+        let mut paths: Vec<_> = files.iter().map(|(path, _)| *path).collect();
         if self.mock_lock {
             paths.push(LOCK);
             host.add_file(LOCK, &fs::read_to_string(dir.join(LOCK)).unwrap());
@@ -194,13 +206,24 @@ impl Fixture {
             Ok(real(&dir, args))
         });
     }
+    /// Makes `cargo <name>` say it failed after it did its work.
+    fn fail_late(&self, name: &'static str) {
+        let dir = self.disk.dir.clone();
+        self.host.on_process("cargo", move |args, _| {
+            let mut out = real(&dir, args);
+            if args[0] == name && changes_files(args) {
+                out.status = Some(101);
+                out.stderr = "failed late".into();
+            }
+            Ok(out)
+        });
+    }
     fn after(&self, hook: impl Fn(&MockHost, &[String]) + 'static) {
         *self.disk.after.borrow_mut() = Box::new(hook);
     }
     fn files(&self) -> Vec<String> {
-        [ROOT, "a/Cargo.toml", "b/Cargo.toml", LOCK]
-            .map(|path| read(&self.host, path))
-            .to_vec()
+        let paths = self.disk.paths.iter();
+        paths.map(|path| read(&self.host, path)).collect()
     }
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
@@ -320,6 +343,7 @@ fn real_cargo_failure_restores_every_file() {
     f.fail_add_for("b");
     let result = f.change(upgrade());
     assert!(error(&result).contains("the second add failed"), "{result}");
+    assert_eq!(result["undo"], "Undo is not offered: the change failed.");
     assert_eq!(f.files(), before);
     let tasks = f.host.tasks();
     let reports: Vec<_> = tasks
@@ -474,6 +498,52 @@ fn real_cargo_direct_install_beside_a_declaration_is_reviewed() {
         "Confirm this change in the review first."
     );
     assert_eq!(f.files(), before);
+}
+
+#[test]
+fn real_cargo_changes_and_restores_a_single_crate() {
+    let build = || {
+        Setup {
+            single: true,
+            a: "sample = '=1.0.0'\n",
+            ..Setup::default()
+        }
+        .build()
+    };
+    for (change, manifest, locked) in [
+        (
+            member("upgrade", &["a"], "1.1.0"),
+            "\"=1.1.0\"",
+            vec!["1.1.0"],
+        ),
+        (member("remove", &["a"], ""), "", vec![]),
+    ] {
+        let mut f = build();
+        let before = f.files();
+        let result = f.change(change);
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(result["undo"], "", "{result}");
+        let root = read(&f.host, ROOT);
+        assert!(root.contains(manifest), "{root}");
+        assert_eq!(root.contains("sample"), !manifest.is_empty(), "{root}");
+        assert_eq!(f.locked(), locked);
+        let undone = call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
+        assert_eq!(undone["undone"], true);
+        assert_eq!(f.files(), before);
+    }
+
+    for (change, command) in [
+        (member("upgrade", &["a"], "1.1.0"), "add"),
+        (member("remove", &["a"], ""), "remove"),
+    ] {
+        let mut f = build();
+        let before = f.files();
+        f.fail_late(command);
+        let result = f.change(change);
+        assert_eq!(error(&result), "failed late");
+        assert_eq!(result["unchanged"], true, "{result}");
+        assert_eq!(f.files(), before);
+    }
 }
 
 #[test]
