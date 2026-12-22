@@ -796,6 +796,61 @@ function detailsPanel() {
   return { ctx, $, sent, row, finish };
 }
 
+function changingPanel() {
+  const page = detailsPanel();
+  const { ctx, $, sent, finish } = page;
+  ctx.setTimeout = ctx.clearTimeout = () => {};
+  ctx.options = () => {};
+  $("scope").value = "";
+  const row = (name, version = "1.0.0") => {
+    const dep = { name, key: name, version, member: "app", kind: "normal", features: [] };
+    return { ...dep, registry: false, refs: [{ ...dep, registry: false }] };
+  };
+  const workspace = (version) => ({
+    members: { app: "app/Cargo.toml" },
+    deps: ["sun", "tide"].flatMap((name) => row(name, version).refs),
+    workspaceDeps: [],
+    transitive: [],
+    audit: {},
+  });
+  const start = (quick = true) => {
+    ctx.previewDependency(row("sun"), row("sun").refs[0], false, {
+      destination: "member",
+      members: ["app"],
+      version: "1.1.0",
+    });
+    finish({ preview: "diff", token: "a", quick });
+    if (!quick) ctx.reviewMessage("review:apply:a");
+    assert.equal(sent.at(-1).op, "apply");
+  };
+  const applied = { diff: "the diff", error: null, moves: "", undo: "" };
+  const selected = () => {
+    const get = "selection && [selection.name, selection.refs[0].version].join(' ')";
+    return runInNewContext(get, ctx);
+  };
+  return { ...page, row, workspace, start, applied, selected };
+}
+
+test("the reload after a change keeps what was picked meanwhile", () => {
+  for (const [pick, expected] of [
+    [() => {}, "sun 1.1.0"],
+    [({ ctx, row }) => ctx.choose(row("tide")), "tide 1.0.0"],
+    [({ $ }) => $("scope").onchange(), null],
+    [({ $ }) => $("query").oninput({ isComposing: true }), null],
+    // Text that leaves the selection alone is not a pick.
+    [({ $ }) => $("filter").oninput(), "sun 1.1.0"],
+  ]) {
+    const page = changingPanel();
+    page.ctx.choose(page.row("sun"));
+    page.start();
+    page.finish(page.applied);
+    assert.equal(page.sent.at(-1).op, "workspace");
+    pick(page);
+    page.finish(page.workspace("1.1.0"));
+    assert.equal(page.selected(), expected, String(pick));
+  }
+});
+
 test("version labels include UTC dates without changing Cargo values", () => {
   const { ctx, $, sent } = detailsPanel();
   ctx.showVersions(

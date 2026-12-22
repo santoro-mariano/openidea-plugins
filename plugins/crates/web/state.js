@@ -174,6 +174,7 @@ function reset() {
   detailError = "";
   memberChanges.clear();
   selection = null;
+  reselect = undefined; // A later pick wins over the reload after a change.
   versions = [];
   $("details").hidden = $("diff").hidden = true;
   $("empty").hidden = false;
