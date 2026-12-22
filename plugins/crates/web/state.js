@@ -25,6 +25,8 @@ let changeText = "",
   workspaceChange,
   applied,
   reselect;
+// What the footer keeps, and the title of the last change that altered a file.
+let lastChange = { text: "", unchanged: false, title: "" };
 const checked = (id) =>
   Array.from(
     $(id).querySelectorAll("input:checked:not(:disabled)"),
@@ -46,12 +48,23 @@ function syncFooter() {
     !busy &&
     $("status").className !== "error";
 }
-function showChange(text, undoReason = "", undoable = !undoReason) {
-  $("lastChange").hidden = !text;
-  $("lastText").textContent = undoReason
-    ? text.replace(/\.$/, "") + ". " + undoReason
-    : text;
-  $("undo").hidden = !undoable;
+function showChange(text, unchanged = false) {
+  lastChange = { ...lastChange, text, unchanged };
+  syncChange();
+}
+// The button follows the plugin: it compares the saved copy with the files.
+function syncChange() {
+  const { text, unchanged, title } = lastChange;
+  const still = "You can still undo the last applied change.";
+  let shown = text;
+  if (unchanged)
+    shown = !data.canUndo
+      ? "Nothing changed"
+      : "Nothing changed. " + (title ? "Last change: " + title : still);
+  else if (!text && data.canUndo) shown = still;
+  $("lastChange").hidden = !shown;
+  $("lastText").textContent = shown;
+  $("undo").hidden = !data.canUndo;
   syncFooter();
 }
 let dateTimer,

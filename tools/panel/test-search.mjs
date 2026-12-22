@@ -325,6 +325,7 @@ function oneClick() {
     sent.push({ op, ...fields });
     ctx.report({ busy: op });
   };
+  ctx.options = () => {};
   runInNewContext("reset = list = () => {};", ctx);
   const reply = (msg) => {
     ctx.report(msg);
@@ -591,6 +592,83 @@ test("a change that changed no file says so, without Undo", () => {
   });
   assert.equal($("lastText").textContent, "Nothing changed");
   assert.equal($("undo").hidden, true);
+});
+
+test("the Undo button and its text follow the workspace reply", () => {
+  const known = "Nothing changed. Last change: Update time · 1.1.0";
+  const unknown = "Nothing changed. You can still undo the last applied change.";
+  const still = "You can still undo the last applied change.";
+  const workspace = (canUndo) => ({ members: {}, deps: [], canUndo });
+  const nothing = { diff: "d", error: null, moves: "", undo: "", unchanged: true };
+  const start = () => {
+    const page = oneClick();
+    const apply = (result, title = "Update time · 1.1.0") => {
+      page.change();
+      page.reply({ preview: "diff", token: "a", quick: true, title });
+      page.reply({ diff: "d", error: null, moves: "", undo: "", ...result });
+    };
+    const shows = (text, button) => {
+      assert.equal(page.$("lastText").textContent, text);
+      assert.equal(page.$("lastChange").hidden, !text);
+      assert.equal(page.$("undo").hidden, !button);
+    };
+    return { ...page, apply, shows };
+  };
+
+  let page = start();
+  page.reply(workspace(false));
+  page.shows("", false);
+  page.reply(workspace(true));
+  page.shows(still, true);
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows(unknown, true);
+
+  page = start();
+  page.apply({});
+  page.reply(workspace(true));
+  page.shows("time updated to 1.1.0", true);
+  page.apply(nothing, "Update other · 2.0.0");
+  page.reply(workspace(true));
+  page.shows(known, true);
+  // Edited by hand since: the button goes, and so does what it would undo.
+  page.reply(workspace(false));
+  page.shows("Nothing changed", false);
+
+  page = start();
+  page.apply({});
+  page.reply(workspace(false));
+  page.shows("time updated to 1.1.0", false);
+  page.reply({ diff: "d", undone: true });
+  page.reply(workspace(false));
+  page.shows("", false);
+
+  page = start();
+  page.apply({}, "Remove time?");
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows("Nothing changed. Last change: Remove time", true);
+});
+
+test("a failed change does not become the last one", () => {
+  const { $, reply, change } = oneClick();
+  const preview = { preview: "diff", token: "a", quick: true };
+  const workspace = { members: {}, deps: [], canUndo: true };
+  change();
+  reply({ ...preview, title: "Update time · 1.1.0" });
+  reply({ diff: "d", error: null, moves: "", undo: "" });
+  change({}, "1.2.0");
+  reply({ ...preview, title: "Update time · 1.2.0" });
+  reply({ diff: "d", error: "resolver said no", moves: "", undo: "x" });
+  reply(workspace);
+  change({}, "1.3.0");
+  reply({ ...preview, title: "Update time · 1.3.0" });
+  reply({ diff: "d", error: null, moves: "", undo: "", unchanged: true });
+  reply(workspace);
+  assert.equal(
+    $("lastText").textContent,
+    "Nothing changed. Last change: Update time · 1.1.0",
+  );
 });
 
 test("only Available omits the group count for empty and populated lists", () => {

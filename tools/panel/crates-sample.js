@@ -31,7 +31,7 @@
     return { members: Object.fromEntries(mem.map((m) => [m, "crates/" + m + "/Cargo.toml"])), hasWorkspace: true, resolved: true, deps,
       workspaceDeps: Object.entries(S.ws).map(([k, d]) => ({ key: k, name: k, shared: true, req: req(d), ...flags(d), inheritors: mem.filter((m) => S.m[m][k] === 1), protected: Object.fromEntries(mem.filter((m) => S.m[m][k] && S.m[m][k] !== 1).map((m) => [m, "Direct"])) })),
       transitive: [["mio", "1.0.3", "tokio"], ["serde_derive", "1.0.219", "serde"], ["critical-section", "1.2.0", "heapless"]].map(([name, version, parent]) => ({ name, version, parent, registry: true, git: false, members: mem })),
-      workspaceVersions: Object.fromEntries(Object.entries(S.ws).map(([k, d]) => [k, d.git ? null : req(d)])), authors: {}, audit: { "tokio@1.43.0": ["RUSTSEC-2025-0023 · Broadcast channel calls clone in parallel"] }, cooldown: "" };
+      workspaceVersions: Object.fromEntries(Object.entries(S.ws).map(([k, d]) => [k, d.git ? null : req(d)])), authors: {}, audit: { "tokio@1.43.0": ["RUSTSEC-2025-0023 · Broadcast channel calls clone in parallel"] }, cooldown: "", canUndo: past.length > 0 };
   };
   const spec = (k, u) => (u === 1 ? k + ".workspace = true" : k + " = " + (u.git || u.path ? "{ " + (u.git ? 'git = "' + u.git + '"' : 'path = "' + u.path + '"') + (u.ref?.[0] ? ", " + u.ref[0] + ' = "' + u.ref[1] + '"' : "") + " }" : u.f?.length ? '{ version = "' + req(u) + '", features = [' + u.f.map((x) => '"' + x + '"').join(", ") + "] }" : '"' + req(u) + '"'));
   const diff = (a, b) => {

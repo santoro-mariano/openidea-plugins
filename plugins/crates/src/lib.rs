@@ -210,6 +210,7 @@ impl Panel {
                 let workspace = Workspace::load(&project)?;
                 let mut response = serde_json::to_value(&workspace).map_err(|e| e.to_string())?;
                 response["audit"] = json!(workspace.audit(&project));
+                response["canUndo"] = json!(changes::can_undo(&workspace));
                 match Cooldown::read() {
                     Ok(Some(policy)) => response["cooldown"] = json!(policy.label),
                     Err(error) => response["cooldown"] = json!(error),

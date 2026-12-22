@@ -1191,6 +1191,14 @@ fn run(project: &host::Project, cmd: &[String], task: &host::Task) -> Result<Str
     Ok(cargo(project, cmd)?.stderr)
 }
 
+/// Whether Undo can be offered: every file still is as the last change left it.
+pub fn can_undo(info: &Workspace) -> bool {
+    store::load(&info.root).is_some_and(|record| {
+        let mut files = record.files.iter();
+        files.all(|(path, (_, after))| info.files.get(path) == Some(after))
+    })
+}
+
 /// Puts back the files of the last applied change: all of them or none.
 pub fn undo(project: &host::Project, task: &host::Task) -> Outcome<Value> {
     let root = project.root().map_err(explain)?;

@@ -125,6 +125,44 @@ fn undo_puts_back_what_it_wrote_when_a_write_fails() {
     refused(&h, &mut p, "Could not undo a/Cargo.toml.");
 }
 
+/// What the workspace reply says about the button.
+fn can_undo(h: &MockHost, p: &mut Panel) -> bool {
+    let reply = call(h, p, json!({"op":"workspace"})).unwrap();
+    assert_eq!(reply["members"].as_object().unwrap().len(), 2);
+    reply["canUndo"].as_bool().unwrap()
+}
+
+#[test]
+fn the_workspace_says_whether_undo_is_there() {
+    let h = fixture();
+    assert!(!can_undo(&h, &mut Panel::default()));
+
+    let (h, mut p) = changed();
+    assert!(can_undo(&h, &mut p));
+    // A new instance, as after a reload of the panel.
+    assert!(can_undo(&h, &mut Panel::default()));
+    for path in ["a/Cargo.toml", LOCK] {
+        let text = read(&h, path);
+        h.add_file(path, &format!("{text}# by hand\n"));
+        assert!(!can_undo(&h, &mut p), "{path}");
+        h.add_file(path, &text);
+        assert!(can_undo(&h, &mut p), "{path}");
+    }
+    let good = record();
+    let mut other = good.clone();
+    other["root"] = json!("/other");
+    let mut outside = good.clone();
+    outside["files"]["c/Cargo.toml"] = json!(["", ""]);
+    for bad in ["{", "", &other.to_string(), &outside.to_string()] {
+        write_record(bad);
+        assert!(!can_undo(&h, &mut p), "{bad}");
+    }
+    write_record(&good.to_string());
+    assert!(can_undo(&h, &mut p));
+    undo(&h, &mut p).unwrap();
+    assert!(!can_undo(&h, &mut p));
+}
+
 /// Applies an update that alters no file, because the fake Cargo writes none.
 fn unchanged(h: &MockHost, p: &mut Panel) {
     let update = json!({"action":"updateAll","scope":":workspace","specs":["sample@1.0.0-beta.1"]});
@@ -144,6 +182,7 @@ fn a_change_that_alters_no_file_keeps_the_one_before() {
     assert_eq!(apply(&h, &mut p, &plan).unwrap()["undo"], "");
     assert_ne!(files(&h), before);
     unchanged(&h, &mut p);
+    assert!(can_undo(&h, &mut p));
     assert_eq!(undo(&h, &mut p).unwrap()["undone"], true);
     assert_eq!(files(&h), before);
 }
@@ -158,6 +197,7 @@ fn undo_is_not_offered_when_nothing_can_be_undone() {
     h.add_file(ROOT, ROOT_TEXT);
     h.add_file("a/Cargo.toml", A);
     unchanged(&h, &mut p);
+    assert!(!can_undo(&h, &mut p));
     refused(&h, &mut p, "Cargo.toml changed or has unsaved edits");
 
     let h = fixture();

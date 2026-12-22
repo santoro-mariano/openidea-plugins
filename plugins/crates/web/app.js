@@ -120,6 +120,7 @@ function report(msg) {
   if (msg.members) {
     if (msg.cooldown !== data.cooldown) detailCache.clear();
     data = msg;
+    syncChange();
     const audit = $("auditStatus");
     audit.textContent = data.audit
       ? "RustSec · local"
@@ -215,6 +216,7 @@ function report(msg) {
       quick: msg.quick === true,
       text: msg.quick === true ? changeText : "Changes applied",
       note: changeNote,
+      title: (msg.title || "").replace(/\?$/, ""),
     };
     changeNote = "";
     if (applied.quick) enqueue("apply", { token: msg.token }, true);
@@ -225,12 +227,21 @@ function report(msg) {
     }
   }
   if (msg.diff && !msg.error && !msg.undone && applied) {
-    const parts = [applied.text, msg.moves, applied.note].filter(Boolean);
-    const text = parts.map((part) => part.replace(/\.$/, "")).join(". ");
-    if (msg.unchanged) showChange("Nothing changed", "", false);
-    else showChange(parts.length > 1 ? text + "." : text, msg.undo);
+    if (msg.unchanged) showChange("", true);
+    else {
+      const { text, note, title } = applied;
+      const parts = [text, msg.moves, note, msg.undo].filter(Boolean);
+      const said = parts.map((part) => part.replace(/\.$/, "")).join(". ");
+      data.canUndo = !msg.undo;
+      lastChange.title = title;
+      showChange(parts.length > 1 ? said + "." : said);
+    }
   }
-  if (msg.undone) showChange("");
+  if (msg.undone) {
+    data.canUndo = false;
+    lastChange.title = "";
+    showChange("");
+  }
   // A one-click change and Undo keep the list where it was. A failure shows its diff.
   if (msg.diff && !msg.error && (msg.undone || applied?.quick)) {
     reselect = selection && (selection.key || selection.name);

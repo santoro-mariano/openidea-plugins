@@ -174,6 +174,27 @@ fn load_workspace(c: &mut Criterion) {
     request(c, "load workspace", json!({"op":"workspace"}));
 }
 
+/// The last change left a record, which is compared with every file.
+fn load_workspace_with_an_undo_record(c: &mut Criterion) {
+    let project = with_new_line();
+    c.bench_function("load workspace with an undo record", |bencher| {
+        bencher.iter_batched(
+            || {
+                let (host, mut panel, plan) = planned(&project, &update());
+                let applied = apply(&host, &mut panel, &plan);
+                assert_eq!(applied["undo"], "", "{applied}");
+                (host, Panel::default())
+            },
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &json!({"op":"workspace"}));
+                assert_eq!(reply["canUndo"], true);
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 fn preview_removal(c: &mut Criterion) {
     request(
         c,
@@ -273,12 +294,17 @@ fn planned(project: &Project, message: &Value) -> (MockHost, Panel, Value) {
 }
 
 /// The lockfile already holds the new line, so the lock step finds it.
-fn apply_and_undo(c: &mut Criterion) {
+fn with_new_line() -> Project {
     let mut project = project();
     let (_, lock) = project.files.last_mut().unwrap();
     lock.push_str(&format!(
         "[[package]]\nname = \"shared00\"\nversion = \"2.0.0\"\nsource = \"{REGISTRY}\"\n"
     ));
+    project
+}
+
+fn apply_and_undo(c: &mut Criterion) {
+    let project = with_new_line();
     c.bench_function("apply and undo", |bencher| {
         bencher.iter_batched(
             || planned(&project, &update()),
@@ -342,6 +368,7 @@ fn failed_apply(c: &mut Criterion) {
 criterion_group!(
     benches,
     load_workspace,
+    load_workspace_with_an_undo_record,
     preview_removal,
     preview_update,
     preview_with_another_pin,
