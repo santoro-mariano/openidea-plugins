@@ -155,7 +155,6 @@ impl Panel {
         let _task = match op {
             "workspace" => Some(host::begin_task("Read Cargo workspace", true)),
             "preview" => Some(host::begin_task("Preview Cargo changes", true)),
-            "apply" => Some(host::begin_task("Apply Cargo changes", false)),
             "search" => Some(host::begin_task("Search crates.io", true)),
             "details" => Some(host::begin_task("Load crate details", true)),
             "updates" => Some(host::begin_task("Check crate updates", true)),
@@ -180,11 +179,11 @@ impl Panel {
                 self.pending = Some(plan);
                 review
             }
-            "apply" => self
-                .pending
-                .take()
-                .ok_or("Preview the changes again.")?
-                .apply(&project, &msg["token"])?,
+            "apply" => {
+                let plan = self.pending.take().ok_or("Preview the changes again.")?;
+                let task = host::begin_task("Apply Cargo changes", false);
+                plan.apply(&project, &msg["token"], &task)?
+            }
             "cancel" => {
                 self.pending = None;
                 json!({})

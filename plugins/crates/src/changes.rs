@@ -526,7 +526,12 @@ impl Plan {
         })
     }
 
-    pub fn apply(self, project: &host::Project, token: &Value) -> Outcome<Value> {
+    pub fn apply(
+        self,
+        project: &host::Project,
+        token: &Value,
+        task: &host::Task,
+    ) -> Outcome<Value> {
         if self.batch && Cooldown::read()?.is_some() {
             return Err("Update all is disabled during a release cooldown.".into());
         }
@@ -539,15 +544,15 @@ impl Plan {
         if self.snapshot(project)? != self.before {
             return Err("Files changed since preview. Refresh and preview again.".into());
         }
-        let mut written = vec![];
+        let mut written = BTreeSet::new();
         let mut output = String::new();
         let result: Outcome<()> = (|| {
             for (path, content) in &self.edits {
                 replace(project, path, &self.before[path], content)?;
-                written.push(path);
+                written.insert(path);
             }
             for cmd in &self.commands {
-                output.push_str(&cargo(project, cmd)?.stderr);
+                output.push_str(&run(project, cmd, task)?);
             }
             if let Some((name, version)) = &self.precise {
                 let lock = project.read_file(LOCK).map_err(explain)?;
@@ -557,20 +562,25 @@ impl Plan {
                 let version = version.to_string();
                 if from != version {
                     let cmd = precise(&format!("{name}@{from}"), &version);
-                    output.push_str(&cargo(project, &cmd)?.stderr);
+                    output.push_str(&run(project, &cmd, task)?);
                 }
             }
             Ok(())
         })();
         let mut error = result.err();
         if let Some(reason) = &mut error {
-            for path in written.into_iter().rev() {
-                if let Err(e) = replace(project, path, &self.edits[path], &self.before[path]) {
-                    reason.push_str(&format!("\nCould not restore {path}. {e}"));
-                }
+            for problem in self.restore(project, &written, task) {
+                reason.push('\n');
+                reason.push_str(&problem);
             }
         }
-        let mut changes = diff(&self.before, &self.snapshot(project)?);
+        let mut changes = match self.snapshot(project) {
+            Ok(after) => diff(&self.before, &after),
+            Err(e) => {
+                error = Some(error.map_or(e.clone(), |reason| format!("{reason}\n{e}")));
+                String::new()
+            }
+        };
         if changes.is_empty() {
             changes = if output.is_empty() {
                 "No changes.".into()
@@ -579,6 +589,43 @@ impl Plan {
             };
         }
         Ok(json!({"diff":changes.chars().take(60000).collect::<String>(),"error":error}))
+    }
+    /// Puts back what a failed apply changed, file by file, and returns what the
+    /// user has to know: each file it could not restore, and a new lockfile.
+    fn restore(
+        &self,
+        project: &host::Project,
+        written: &BTreeSet<&String>,
+        task: &host::Task,
+    ) -> Vec<String> {
+        task.report(0, None, Some("Restoring files"));
+        let after: Vec<_> = self
+            .before
+            .iter()
+            .filter(|(path, _)| {
+                path.as_str() == LOCK || self.writes.contains(*path) || written.contains(path)
+            })
+            .map(|(path, before)| (path, before, project.read_file(path).map_err(explain)))
+            .collect();
+        let mut problems = vec![];
+        for (path, before, current) in after {
+            if current.as_ref() == Ok(before) {
+                continue;
+            }
+            task.report(0, None, Some(&format!("Restoring {path}")));
+            // Cargo's own writes are known only from the file; ours from the plan.
+            let restored = current.and_then(|current| {
+                let ours = self.edits.get(path).filter(|_| !self.writes.contains(path));
+                replace(project, path, ours.unwrap_or(&current), before)
+            });
+            if let Err(e) = restored {
+                problems.push(format!("Could not restore {path}. {e}"));
+            }
+        }
+        if !self.before.contains_key(LOCK) && project.exists(LOCK).unwrap_or(false) {
+            problems.push("Cargo.lock was created and stays.".into());
+        }
+        problems
     }
     fn snapshot(&self, project: &host::Project) -> Outcome<Files> {
         let mut files = Files::new();
@@ -633,6 +680,11 @@ fn set_requirement(doc: &mut DocumentMut, key: &str, requirement: &str) -> Outco
 
 fn precise(spec: &str, version: &str) -> Vec<String> {
     words(&["update", "-p", spec, "--precise", version])
+}
+
+fn run(project: &host::Project, cmd: &[String], task: &host::Task) -> Outcome<String> {
+    task.report(0, None, Some(&format!("cargo {}", cmd.join(" "))));
+    Ok(cargo(project, cmd)?.stderr)
 }
 
 fn check_saved(project: &host::Project, path: &str, text: &str) -> Outcome<()> {

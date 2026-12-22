@@ -6,11 +6,13 @@ use super::*;
 use std::{cell::RefCell, fs, path::Path, path::PathBuf, process::Command, rc::Rc};
 use tempfile::TempDir;
 
+type Hook = Box<dyn Fn(&MockHost, &[String])>;
 struct Disk {
     host: Rc<MockHost>,
     dir: PathBuf,
+    paths: Vec<&'static str>,
+    after: RefCell<Hook>,
 }
-const PATHS: [&str; 4] = [ROOT, "a/Cargo.toml", "b/Cargo.toml", LOCK];
 thread_local! {
     static DISK: RefCell<Option<Rc<Disk>>> = const { RefCell::new(None) };
 }
@@ -20,21 +22,22 @@ pub fn sync_out() {
         return;
     };
     let project = disk.host.invocation().project().unwrap();
-    for path in PATHS {
+    for path in &disk.paths {
         if let Ok(text) = project.read_file(path) {
             fs::write(disk.dir.join(path), text).unwrap();
         }
     }
 }
-pub fn sync_in(_: &[String]) {
+pub fn sync_in(args: &[String]) {
     let Some(disk) = DISK.with_borrow(Clone::clone) else {
         return;
     };
-    for path in PATHS {
+    for path in &disk.paths {
         if let Ok(text) = fs::read_to_string(disk.dir.join(path)) {
             disk.host.add_file(path, &text);
         }
     }
+    (disk.after.borrow())(&disk.host, args);
 }
 
 fn real(dir: &Path, args: &[String]) -> ProcessOutput {
@@ -55,6 +58,7 @@ fn real(dir: &Path, args: &[String]) -> ProcessOutput {
 struct Fixture {
     host: Rc<MockHost>,
     panel: Panel,
+    disk: Rc<Disk>,
     _tmp: TempDir,
 }
 impl Drop for Fixture {
@@ -63,11 +67,23 @@ impl Drop for Fixture {
     }
 }
 
-#[derive(Default)]
 struct Setup {
     shared: &'static str,
     a: &'static str,
     b: &'static str,
+    mock_lock: bool,
+    write: bool,
+}
+impl Default for Setup {
+    fn default() -> Self {
+        Self {
+            shared: "",
+            a: "",
+            b: "",
+            mock_lock: true,
+            write: true,
+        }
+    }
 }
 
 impl Setup {
@@ -81,11 +97,11 @@ impl Setup {
             .tempdir_in(target)
             .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
-        let host = Rc::new(MockHost::install().with_capabilities(&[
-            "project.read",
-            "process:cargo",
-            "project.write",
-        ]));
+        let mut capabilities = vec!["project.read", "process:cargo"];
+        if self.write {
+            capabilities.push("project.write");
+        }
+        let host = Rc::new(MockHost::install().with_capabilities(&capabilities));
         host.set_project_root(Some(dir.to_str().unwrap()));
         fs::create_dir_all(dir.join(".cargo")).unwrap();
         fs::write(
@@ -130,25 +146,59 @@ impl Setup {
         {
             run(&["update", "-p", "sample@1.2.0", "--precise", "1.0.0"]);
         }
-        host.add_file(LOCK, &fs::read_to_string(dir.join(LOCK)).unwrap());
+        let mut paths = vec![ROOT, "a/Cargo.toml", "b/Cargo.toml"];
+        if self.mock_lock {
+            paths.push(LOCK);
+            host.add_file(LOCK, &fs::read_to_string(dir.join(LOCK)).unwrap());
+        }
         let folder = dir.clone();
         host.on_process("cargo", move |args, _| Ok(real(&folder, args)));
-        DISK.set(Some(Rc::new(Disk {
+        let disk = Rc::new(Disk {
             host: host.clone(),
             dir,
-        })));
+            paths,
+            after: RefCell::new(Box::new(|_, _| {})),
+        });
+        DISK.set(Some(disk.clone()));
         Fixture {
             host,
             panel: Panel::default(),
+            disk,
             _tmp: tmp,
         }
     }
+}
+
+fn changes_files(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "--dry-run")
 }
 
 impl Fixture {
     fn change(&mut self, msg: Value) -> Value {
         let plan = preview(&self.host, &mut self.panel, msg).unwrap();
         apply(&self.host, &mut self.panel, &plan).unwrap()
+    }
+    /// Makes the `cargo add` for `member` fail after the earlier commands ran.
+    fn fail_add_for(&self, member: &'static str) {
+        let dir = self.disk.dir.clone();
+        self.host.on_process("cargo", move |args, _| {
+            if args[0] == "add" && args.last().is_some_and(|a| a == member) && changes_files(args) {
+                return Ok(ProcessOutput {
+                    status: Some(101),
+                    stdout: String::new(),
+                    stderr: "the second add failed".into(),
+                });
+            }
+            Ok(real(&dir, args))
+        });
+    }
+    fn after(&self, hook: impl Fn(&MockHost, &[String]) + 'static) {
+        *self.disk.after.borrow_mut() = Box::new(hook);
+    }
+    fn files(&self) -> Vec<String> {
+        [ROOT, "a/Cargo.toml", "b/Cargo.toml", LOCK]
+            .map(|path| read(&self.host, path))
+            .to_vec()
     }
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
@@ -171,6 +221,12 @@ fn shared(version: &str) -> Value {
 fn member(action: &str, members: &[&str], version: &str) -> Value {
     json!({"action":action,"destination":"member","name":"sample","members":members,"kind":"normal","version":version})
 }
+fn error(result: &Value) -> &str {
+    result["error"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no error in {result}"))
+}
+
 #[test]
 fn real_cargo_shared_breaking_update() {
     for (entry, chosen, expected) in [
@@ -208,6 +264,7 @@ fn real_cargo_shared_breaking_update() {
         shared: "sample = '1.0'\n",
         a: INHERIT,
         b: "sample = '1'\n",
+        ..Setup::default()
     }
     .build();
     let result = other.change(shared("2.0.0"));
@@ -228,5 +285,125 @@ fn real_cargo_shared_breaking_update() {
         let result = f.change(member(action, &["a"], chosen));
         assert!(result["error"].is_null(), "{action} {chosen}: {result}");
         assert_eq!(f.locked(), [chosen], "{action}");
+    }
+}
+
+#[test]
+fn real_cargo_failure_restores_every_file() {
+    let two = || Setup {
+        a: "sample = '1.0'\n",
+        b: "sample = '1.0'\n",
+        ..Setup::default()
+    };
+    let upgrade = || member("upgrade", &["a", "b"], "2.0.0");
+
+    let mut f = two().build();
+    let before = f.files();
+    f.fail_add_for("b");
+    let result = f.change(upgrade());
+    assert!(error(&result).contains("the second add failed"), "{result}");
+    assert_eq!(f.files(), before);
+    let tasks = f.host.tasks();
+    let reports: Vec<_> = tasks
+        .last()
+        .unwrap()
+        .reports
+        .iter()
+        .map(|r| r.2.as_deref().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        reports,
+        [
+            "cargo add sample@2.0.0 --default-features -p a",
+            "cargo add sample@2.0.0 --default-features -p b",
+            "Restoring files",
+            "Restoring Cargo.lock",
+            "Restoring a/Cargo.toml",
+        ]
+    );
+    drop(f);
+
+    // A failing lockfile update: another member needs a newer version of the chosen line.
+    let mut newer = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        b: "sample = '2.1'\n",
+        ..Setup::default()
+    }
+    .build();
+    let before = newer.files();
+    let result = newer.change(shared("2.0.0"));
+    error(&result);
+    assert_eq!(newer.files(), before);
+    drop(newer);
+
+    // A manifest no Cargo command writes is left alone once edited by hand.
+    let mut hand = Setup {
+        shared: "sample = '1.0'\n",
+        a: INHERIT,
+        b: "sample = '2.1'\n",
+        ..Setup::default()
+    }
+    .build();
+    let before = hand.files();
+    hand.after(|host, args| {
+        if args[0] == "tree" {
+            let text = read(host, ROOT);
+            host.add_file(ROOT, &format!("{text}# by hand\n"));
+        }
+    });
+    let result = hand.change(shared("2.0.0"));
+    assert!(
+        error(&result).contains("Could not restore Cargo.toml."),
+        "{result}"
+    );
+    assert!(read(&hand.host, ROOT).contains("# by hand"));
+    assert_eq!(read(&hand.host, LOCK), before[3]);
+    drop(hand);
+
+    let mut denied = Setup {
+        write: false,
+        ..two()
+    }
+    .build();
+    denied.fail_add_for("b");
+    let result = denied.change(upgrade());
+    for part in [
+        "the second add failed",
+        "Could not restore a/Cargo.toml.",
+        "Could not restore Cargo.lock.",
+        "project.write",
+    ] {
+        assert!(error(&result).contains(part), "{part}: {result}");
+    }
+    drop(denied);
+
+    // A lockfile that did not exist stays, and one that cannot be read keeps Cargo's text.
+    for created in [true, false] {
+        let mut f = Setup {
+            mock_lock: false,
+            ..two()
+        }
+        .build();
+        let before = read(&f.host, "a/Cargo.toml");
+        f.fail_add_for("b");
+        f.after(move |host, args| {
+            if args[0] == "add" && changes_files(args) {
+                if created {
+                    host.add_file(LOCK, "version = 4\n");
+                } else {
+                    host.add_dir(LOCK);
+                }
+            }
+        });
+        let result = f.change(upgrade());
+        assert!(error(&result).contains("the second add failed"), "{result}");
+        assert_eq!(read(&f.host, "a/Cargo.toml"), before);
+        if created {
+            assert!(
+                error(&result).contains("Cargo.lock was created and stays."),
+                "{result}"
+            );
+        }
     }
 }
