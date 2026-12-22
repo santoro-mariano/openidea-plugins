@@ -14,6 +14,10 @@ function dependencyRow(item, row, metadata) {
     badge.className = "new";
     badge.textContent = "↑ " + row.latest;
     badge.title = "Update available";
+    if (row.refs?.some((ref) => isBreaking(ref.version, row.latest))) {
+      badge.className = "new breaking";
+      badge.title = "Breaking update available";
+    }
     item.append(badge);
   }
   if (!actionable) return item;
@@ -42,10 +46,15 @@ function dependencyRow(item, row, metadata) {
   }
   const name = row.key || row.name;
   if (canUpdate) {
+    const breaking = isBreaking(dep.version, row.latest);
     const update = shortcut(
       false,
-      "Update " + name + " to " + row.latest,
-      "new",
+      "Update " +
+        name +
+        " to " +
+        row.latest +
+        (breaking ? ", a breaking version. Review first." : ""),
+      breaking ? "new breaking" : "new",
     );
     update.textContent = "↑ " + row.latest;
     line.append(...metadata);

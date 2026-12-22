@@ -18,6 +18,10 @@ let selection,
   warning = "";
 const collapsed = new Set(["Transitive"]);
 const memberChanges = new Map();
+// What the footer says once the change being previewed is applied.
+let changeText = "",
+  applied,
+  reselect;
 const checked = (id) =>
   Array.from(
     $(id).querySelectorAll("input:checked:not(:disabled)"),
@@ -30,6 +34,20 @@ function atRoot() {
 function statusLine(text, failed = false) {
   $("status").textContent = text;
   $("status").className = failed ? "error" : "muted";
+  syncFooter();
+}
+// The last change stands in for the idle status. Progress and errors show beside it.
+function syncFooter() {
+  $("status").hidden =
+    $("lastChange").hidden === false &&
+    !busy &&
+    $("status").className !== "error";
+}
+function showChange(text, undoReason = "") {
+  $("lastChange").hidden = !text;
+  $("lastText").textContent = undoReason ? text + ". " + undoReason : text;
+  $("undo").hidden = Boolean(undoReason);
+  syncFooter();
 }
 let dateTimer,
   checkingName,

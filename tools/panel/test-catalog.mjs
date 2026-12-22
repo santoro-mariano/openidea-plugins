@@ -11,7 +11,7 @@ function model() {
   );
   return runInNewContext(
     code +
-      "\n({catalog,featureChoices,primaryAction,hasChanges,featureGroups,canEditInstalled,versionStatus,installChoices,dependencySource,sourceBadge})",
+      "\n({catalog,featureChoices,primaryAction,hasChanges,featureGroups,canEditInstalled,versionStatus,installChoices,dependencySource,sourceBadge,isBreaking})",
   );
 }
 const dep = {
@@ -664,4 +664,21 @@ test("update rows use oldest installed publication first, unknown dates last", (
       ["zulu", "charlie", "delta", "bravo", "alpha"],
     );
   }
+});
+
+test("an update is breaking on the same pairs the plugin calls another line", () => {
+  const { isBreaking } = model();
+  const lines = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../plugins/crates/src/tests/version-lines.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  for (const [from, to, same] of lines)
+    assert.equal(isBreaking(from, to), !same, `${from} ${to}`);
+  assert.equal(isBreaking("1.0.0, 2.0.0", "2.1.0"), true);
+  assert.equal(isBreaking(undefined, "2.0.0"), false);
 });

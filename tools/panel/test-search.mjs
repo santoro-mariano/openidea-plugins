@@ -151,6 +151,8 @@ function renderPanel() {
     URL,
     openidea: { postMessage: (msg) => sent.push(msg) },
   };
+  loadPanel(ctx, ["catalog.js"]);
+  ctx.sourceBadge = () => "";
   loadPanel(ctx);
   return { ctx, $, sent };
 }
@@ -260,13 +262,6 @@ test("workspace removal previews the selected key and waits for confirmation", (
   ctx.WORKSPACE = $("scope").value = ":workspace";
   ctx.request = (op, fields) => sent.push({ op, ...fields });
   $("features").querySelectorAll = $("members").querySelectorAll = () => [];
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   const pills = new Set();
   $("installed").classList = {
     toggle(name, on) {
@@ -320,6 +315,118 @@ test("closing a review cancels once and ignores late confirmations", () => {
   ctx.reviewMessage("review:closed");
   ctx.reviewMessage("review:apply:abc");
   assert.deepEqual(sent, ["review:open", "cancel"]);
+});
+
+// A page with one request log, past the first workspace load.
+function oneClick() {
+  const page = renderPanel();
+  const { ctx, sent } = page;
+  ctx.request = (op, fields) => {
+    sent.push({ op, ...fields });
+    ctx.report({ busy: op });
+  };
+  runInNewContext("reset = list = () => {};", ctx);
+  const reply = (msg) => {
+    ctx.report(msg);
+    ctx.report({ done: true });
+  };
+  const change = (dep = {}, version = "1.1.0") => {
+    ctx.previewDependency(
+      { name: "time" },
+      { name: "time", version: "1.0.0", ...dep },
+      false,
+      { destination: "member", members: ["app"], version },
+    );
+  };
+  const ops = () => sent.map((item) => item.op ?? item);
+  return { ...page, reply, change, ops };
+}
+
+test("a quick change applies without the review and offers Undo", () => {
+  const { $, reply, change, ops, sent } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  assert.deepEqual(ops(), ["preview", "apply"]);
+  assert.equal(sent[1].token, "a");
+  reply({
+    diff: "d",
+    error: null,
+    moves: "Also moves time to 1.1.0 in b.",
+    undo: "",
+  });
+  assert.equal(ops().at(-1), "workspace");
+  assert.equal($("lastChange").hidden, false);
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Also moves time to 1.1.0 in b.",
+  );
+  assert.equal($("undo").hidden, false);
+});
+
+test("without quick the review opens, also after a failed one-click change", () => {
+  const { ctx, $, reply, change, ops } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({ diff: "No changes.", error: "resolver said no", moves: "", undo: "x" });
+  assert.equal($("diff").textContent, "No changes.");
+  assert.notEqual($("lastChange").hidden, false);
+  // The workspace is read again, then the error returns to the footer.
+  ctx.report({ done: true });
+  assert.match($("status").textContent, /resolver said no/);
+  change();
+  reply({ preview: "diff", token: "b" });
+  assert.equal(ops().at(-1), "review:open");
+});
+
+test("a reviewed change shows its diff, who moved, and Undo", () => {
+  const { ctx, $, reply, change, ops } = oneClick();
+  change({}, "2.0.0");
+  reply({ preview: "diff", token: "a", quick: false });
+  ctx.reviewMessage("review:apply:a");
+  assert.equal(ops().at(-1), "apply");
+  reply({ diff: "d", error: null, moves: "Also moves time.", undo: "" });
+  assert.equal($("diff").textContent, "d");
+  assert.equal($("lastText").textContent, "Changes applied. Also moves time.");
+  assert.equal($("lastChange").hidden, false);
+});
+
+test("Undo restores, and a reason replaces the button", () => {
+  const { $, reply, change, ops } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "",
+    undo: "Undo is not offered: this change created Cargo.lock.",
+  });
+  assert.equal($("undo").hidden, true);
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Undo is not offered: this change created Cargo.lock.",
+  );
+  reply({ done: true });
+  $("undo").onclick();
+  assert.equal(ops().at(-1), "undo");
+  reply({ diff: "d", undone: true });
+  assert.equal($("lastChange").hidden, true);
+  assert.equal(ops().at(-1), "workspace");
+});
+
+test("a breaking update is marked on the row", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "app";
+  const dep = { name: "time", member: "app", registry: true, shared: true };
+  const update = (version, latest) =>
+    ctx.group(
+      "Installed",
+      [{ name: "time", refs: [{ ...dep, version }], latest }],
+      "",
+    ).children[1].children[1];
+  assert.equal(update("1.0.0", "1.1.0").className, "rowAction new");
+  const breaking = update("1.0.0", "2.0.0");
+  assert.equal(breaking.className, "rowAction new breaking");
+  assert.match(breaking["aria-label"], /breaking version/);
 });
 
 test("only Available omits the group count for empty and populated lists", () => {
@@ -421,13 +528,6 @@ test("header and Info open the current documentation only on click", () => {
 
 function detailsPanel() {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("installed").classList = { toggle() {} };
   $("filter").value = "";
@@ -611,13 +711,6 @@ test("committing composed text starts one debounced search for moon", () => {
 
 test("Available shows search progress, errors, retry and the registry results", () => {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("query").value = "moon";
   $("list").scrollTop = 300;
@@ -655,13 +748,6 @@ test("Available shows search progress, errors, retry and the registry results", 
 
 test("category pills immediately search the slug and clear on the next selection", () => {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   ctx.clearTimeout = () => {};
   ctx.request = (op, fields) => sent.push({ op, ...fields });
   $("query").focus = () => {};
@@ -708,13 +794,6 @@ test("typed filters debounce, wait for a value and keep the original query for r
 
 test("combined filters work in either order and deduplicate terms", () => {
   const { ctx } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   const category = "development-tools::cargo-plugins";
   for (const query of [
     "category:" +
@@ -749,13 +828,6 @@ test("incomplete filters never submit a partial search", () => {
 
 function scrollingPanel(query) {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("query").value = query;
   const pane = $("list");

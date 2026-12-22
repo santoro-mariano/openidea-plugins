@@ -52,6 +52,9 @@ function previewDependency(row, dep, remove, fields) {
         ? "update"
         : "upgrade"
       : "add";
+  changeText =
+    row.name +
+    (!dep ? " added" : changing ? " updated to " + version : " updated");
   enqueue(
     "preview",
     {
@@ -83,6 +86,7 @@ function report(msg) {
         preview: "Previewing changes",
         apply: "Applying changes",
         cancel: "Canceling",
+        undo: "Undoing the last change",
       }[busy] + "…",
     );
     controls();
@@ -107,6 +111,16 @@ function report(msg) {
     ]);
     if (!data.hasWorkspace) $("scope").value = "";
     list();
+    if (reselect) {
+      const { installed } = catalog(data, [], [], $("scope").value, "");
+      const row = installed.find((entry) => entry.key === reselect);
+      reselect = undefined;
+      if (row) choose(row);
+      else {
+        reset();
+        list();
+      }
+    }
     enqueue("updates");
     if (searchTimer === undefined && !tasks.some((t) => t.op === "search"))
       enqueue("search", { query: queryText() });
@@ -165,11 +179,32 @@ function report(msg) {
     features(versionsOnly);
   }
   if (msg.preview) {
-    review = msg;
-    statusLine("Waiting for confirmation…");
-    openidea.postMessage("review:open");
+    applied = {
+      quick: msg.quick === true,
+      text: msg.quick === true ? changeText : "Changes applied",
+    };
+    if (applied.quick) enqueue("apply", { token: msg.token }, true);
+    else {
+      review = msg;
+      statusLine("Waiting for confirmation…");
+      openidea.postMessage("review:open");
+    }
   }
-  if (msg.diff) {
+  if (msg.diff && !msg.error && !msg.undone && applied) {
+    const text = [applied.text, msg.moves]
+      .filter(Boolean)
+      .map((part) => part.replace(/\.$/, ""))
+      .join(". ");
+    showChange(msg.moves ? text + "." : text, msg.undo);
+  }
+  if (msg.undone) showChange("");
+  // A one-click change and Undo keep the list where it was. A failure shows its diff.
+  if (msg.diff && !msg.error && (msg.undone || applied?.quick)) {
+    reselect = selection && (selection.key || selection.name);
+    updates = [];
+    tasks = [];
+    enqueue("workspace");
+  } else if (msg.diff) {
     updates = [];
     reset();
     $("empty").hidden = true;
@@ -323,6 +358,10 @@ $("directInstall").onclick = () => {
 $("workspaceInstall").onclick = () => {
   menu.hidePopover();
   preview(false, "workspace");
+};
+$("undo").onclick = () => {
+  warning = "";
+  enqueue("undo", {}, true);
 };
 $("primary").onclick = () => preview(false);
 $("remove").onclick = () => preview(true);
