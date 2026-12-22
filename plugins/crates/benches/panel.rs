@@ -209,6 +209,25 @@ fn preview_update(c: &mut Criterion) {
     });
 }
 
+/// Another member pins the crate, so its entry joins the change.
+fn preview_with_another_pin(c: &mut Criterion) {
+    let project = pinned();
+    let message = json!({"op":"preview","action":"upgrade","name":"pinned","version":"1.1.0",
+        "members":["member00"],"kind":"normal"});
+    c.bench_function("preview with another pin", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                let summary = reply["summary"].as_str().unwrap();
+                assert!(summary.contains("in member01"), "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Applies the previewed update, confirmed as the review dialog does.
 fn apply(host: &MockHost, panel: &mut Panel, plan: &Value) -> Value {
     let confirmed = format!("review:apply:{}", plan["token"].as_str().unwrap());
@@ -301,6 +320,7 @@ criterion_group!(
     load_workspace,
     preview_removal,
     preview_update,
+    preview_with_another_pin,
     apply_and_undo,
     update_two_pins,
     failed_apply

@@ -44,12 +44,29 @@ struct Add {
     /// The entry has this requirement already, so the command may write nothing.
     holds: bool,
 }
+impl Add {
+    /// Writes `requirement` to the entry and keeps the rest of it.
+    fn requirement(info: &Workspace, d: &Dependency, requirement: &str) -> Self {
+        let mut cmd = words(&["add", &format!("{}@{requirement}", d.name)]);
+        if d.kind != "normal" {
+            cmd.push(format!("--{}", d.kind));
+        }
+        cmd.extend(words(&["-p", &d.member]));
+        Self {
+            manifest: info.members[&d.member].clone(),
+            cmd,
+            holds: false,
+        }
+    }
+}
 /// A dependency entry the change writes or moves.
 struct Entry {
     /// The member that holds it, or `None` for the workspace declaration.
     member: Option<String>,
     requirement: String,
     installed: String,
+    /// The user chose it. Another one has to change too, or may block the change.
+    asked: bool,
 }
 impl Entry {
     fn own(d: &Dependency) -> Self {
@@ -57,6 +74,7 @@ impl Entry {
             member: Some(d.member.clone()),
             requirement: d.req.clone(),
             installed: d.version.clone(),
+            asked: true,
         }
     }
     fn workspace(d: &Declaration) -> Self {
@@ -64,6 +82,7 @@ impl Entry {
             member: None,
             requirement: d.req.clone(),
             installed: d.version.clone(),
+            asked: true,
         }
     }
 }
@@ -468,7 +487,7 @@ impl Plan {
             {
                 return Err("Choose a registry version".into());
             }
-            self.member_update(info, r, &refs, &mut effect)?;
+            self.member_update(info, r, &refs, &mut effect, review)?;
             self.effect = Some(effect);
             return Ok(());
         }
@@ -547,6 +566,9 @@ impl Plan {
                 });
             }
         }
+        if action == "upgrade" {
+            adds.extend(blocking(info, r, &refs, &mut effect, review)?);
+        }
         self.add_all(adds);
         if action == "upgrade" {
             self.lock_later(name, version)?;
@@ -588,7 +610,8 @@ impl Plan {
             .collect();
         self.quick = new.pre.is_empty()
             && effect.entries.iter().all(|e| {
-                plain(&e.requirement)
+                e.asked
+                    && plain(&e.requirement)
                     && semver::Version::parse(&e.installed)
                         .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
             })
@@ -641,6 +664,7 @@ impl Plan {
         r: &Request,
         refs: &[&Dependency],
         effect: &mut Effect,
+        review: &mut Review,
     ) -> Outcome<()> {
         let (name, version) = (r.name.as_str(), r.version.as_str());
         let mut installed = BTreeSet::new();
@@ -664,18 +688,10 @@ impl Plan {
                 if dep.key != name {
                     return Err("Cannot replace a path, Git or renamed dependency".into());
                 }
-                let mut cmd = words(&["add", &format!("{name}@{requirement}")]);
-                if r.kind != "normal" {
-                    cmd.push(format!("--{}", r.kind));
-                }
-                cmd.extend(words(&["-p", member]));
-                adds.push(Add {
-                    manifest: info.members[member].clone(),
-                    cmd,
-                    holds: false,
-                });
+                adds.push(Add::requirement(info, dep, &requirement));
             }
         }
+        adds.extend(blocking(info, r, refs, effect, review)?);
         if !adds.is_empty() {
             self.add_all(adds);
             return self.lock_later(name, version);
@@ -926,6 +942,58 @@ fn plain(requirement: &str) -> bool {
     semver::VersionReq::parse(requirement).is_ok_and(
         |r| matches!(r.comparators.as_slice(), [c] if matches!(c.op, Exact | Caret | Tilde)),
     )
+}
+
+/// The entries nobody chose that keep the crate from reaching the new version:
+/// Cargo has one version per compatibility line, and their requirement excludes
+/// it. A plain one changes too, the others stay, and the review names them all.
+fn blocking(
+    info: &Workspace,
+    r: &Request,
+    refs: &[&Dependency],
+    effect: &mut Effect,
+    review: &mut Review,
+) -> Outcome<Vec<Add>> {
+    let new = semver::Version::parse(&r.version).map_err(|_| "Invalid version")?;
+    let mut adds = vec![];
+    let mut notes = vec![];
+    for dep in refs {
+        let chosen = r.members.contains(&dep.member) && dep.kind == r.kind;
+        let on_line = dep
+            .version
+            .split(", ")
+            .any(|v| semver::Version::parse(v).is_ok_and(|v| same_line(&v, &new)));
+        if chosen || !dep.registry || !on_line {
+            continue;
+        }
+        let Some(requirement) = new_requirement(&dep.req, &r.version)? else {
+            continue;
+        };
+        let (name, member, section) = (&dep.name, &dep.member, section(&dep.kind)?);
+        if dep.shared || dep.target.is_some() || dep.key != *name {
+            let file = if dep.shared {
+                "the root Cargo.toml"
+            } else {
+                &info.members[member]
+            };
+            notes.push(format!(
+                "{name} in {member} ({section}) requires {} and stays as it is. If Cargo refuses this update, change it in {file}.",
+                dep.req
+            ));
+        } else {
+            notes.push(format!(
+                "Also updates {name} in {member} ({section}) from {} to {requirement}.",
+                dep.req
+            ));
+            adds.push(Add::requirement(info, dep, &requirement));
+        }
+        effect.entries.push(Entry {
+            asked: false,
+            ..Entry::own(dep)
+        });
+    }
+    review.summary = notes.join(" ");
+    Ok(adds)
 }
 
 /// `None` when `requirement` already admits `version`, else the one to write.

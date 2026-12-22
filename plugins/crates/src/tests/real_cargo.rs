@@ -760,10 +760,11 @@ fn real_cargo_finishes_an_update_of_several_requirements() {
         ),
         (
             // `b` keeps its text, so its own run proves nothing while the others are pinned.
+            // Cargo would rewrite other quotes.
             "one holds the requirement",
             Setup {
                 c: "sample = '=1.1.0'\n",
-                ..newer("sample = '=1.1.0'\n", "sample = '1.0.0'\n")
+                ..newer("sample = '=1.1.0'\n", "sample = \"1.0.0\"\n")
             },
             member("upgrade", all, "1.0.0"),
             vec!["=1.0.0", "1.0.0", "=1.0.0"],
@@ -873,6 +874,191 @@ fn real_cargo_stops_at_a_failure_that_no_later_step_repairs() {
         assert_eq!(f.added(), ran, "{case}");
         assert_eq!(f.files(), before, "{case}");
         assert_eq!(result["unchanged"], true, "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_updates_another_pin_after_a_review() {
+    let both_kinds = "sample = '=1.0.0'\n[dev-dependencies]\nsample = '=1.0.0'\n";
+    let detailed = "[dev-dependencies]\nsample = { version = '=1.0.0', default-features = false, features = ['extra'] }\n";
+    let mut early = member("upgrade", &["a"], "1.2.0-beta.1");
+    early["name"] = json!("early");
+    for (case, a, b, msg, summary, (path, section, requirement)) in [
+        (
+            "another member",
+            PIN,
+            PIN,
+            member("upgrade", &["a"], "1.1.0"),
+            "Also updates sample in b (dependencies) from =1.0.0 to =1.1.0.",
+            ("b/Cargo.toml", "dependencies", "=1.1.0"),
+        ),
+        (
+            "the chosen one admits the version",
+            "sample = '1.0'\n",
+            PIN,
+            member("update", &["a"], "1.1.0"),
+            "Also updates sample in b (dependencies) from =1.0.0 to =1.1.0.",
+            ("b/Cargo.toml", "dependencies", "=1.1.0"),
+        ),
+        (
+            "another kind of the same member",
+            both_kinds,
+            "",
+            member("update", &["a"], "1.1.0"),
+            "Also updates sample in a (dev-dependencies) from =1.0.0 to =1.1.0.",
+            ("a/Cargo.toml", "dev-dependencies", "=1.1.0"),
+        ),
+        (
+            "another kind of another member",
+            PIN,
+            detailed,
+            member("upgrade", &["a"], "1.1.0"),
+            "Also updates sample in b (dev-dependencies) from =1.0.0 to =1.1.0.",
+            ("b/Cargo.toml", "dev-dependencies", "=1.1.0"),
+        ),
+        (
+            "pre-release",
+            "early = '1.0'\n",
+            "early = '1.0'\n",
+            early,
+            "Also updates early in b (dependencies) from ^1.0 to 1.2.0-beta.1.",
+            ("b/Cargo.toml", "dependencies", "1.2.0-beta.1"),
+        ),
+    ] {
+        let mut f = Setup {
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        let name = msg["name"].as_str().unwrap().to_owned();
+        let version = msg["version"].as_str().unwrap().to_owned();
+        let plan = preview(&f.host, &mut f.panel, msg.clone()).unwrap();
+        assert_eq!(plan["summary"], summary, "{case}");
+        assert_eq!(plan["quick"], false, "{case}");
+        assert_eq!(plan["moves"], "", "{case}");
+        let unconfirmed = json!({"op":"apply","token":plan["token"]});
+        assert_eq!(
+            call(&f.host, &mut f.panel, unconfirmed).unwrap_err(),
+            "Confirm this change in the review first."
+        );
+        assert_eq!(f.files(), before, "{case}");
+
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(f.requirement(path, section, &name), requirement, "{case}");
+        assert_eq!(f.versions(&name), [version], "{case}");
+        if b == detailed {
+            let text = disk(&f.host, path);
+            assert!(text.contains("default-features = false"), "{text}");
+            assert!(text.contains("features = [\"extra\"]"), "{text}");
+        }
+    }
+}
+
+#[test]
+fn real_cargo_names_a_pin_it_leaves_alone() {
+    for (case, shared, b, requirement, file) in [
+        ("inherited", PIN, INHERIT, "=1.0.0", "the root Cargo.toml"),
+        (
+            "for one target",
+            "",
+            "[target.'cfg(all())'.dependencies]\nsample = '=1.0.0'\n",
+            "=1.0.0",
+            "b/Cargo.toml",
+        ),
+        (
+            "renamed",
+            "",
+            "other = { package = 'sample', version = '~1.0.0' }\n",
+            "~1.0.0",
+            "b/Cargo.toml",
+        ),
+    ] {
+        for action in ["update", "upgrade"] {
+            let mut f = Setup {
+                shared,
+                a: PIN,
+                b,
+                ..Setup::default()
+            }
+            .build();
+            let before = f.files();
+            let msg = member(action, &["a"], "1.1.0");
+            let plan = preview(&f.host, &mut f.panel, msg.clone()).unwrap();
+            assert_eq!(
+                plan["summary"],
+                format!(
+                    "sample in b (dependencies) requires {requirement} and stays as it is. If Cargo refuses this update, change it in {file}."
+                ),
+                "{case}"
+            );
+            assert_eq!(plan["quick"], false, "{case}");
+            let result = f.change(msg);
+            assert!(error(&result).contains("sample"), "{case}: {result}");
+            assert_eq!(result["unchanged"], true, "{case}");
+            assert_eq!(f.files(), before, "{case}");
+        }
+    }
+}
+
+#[test]
+fn real_cargo_restores_a_pin_nobody_selected() {
+    let mut f = Setup {
+        a: PIN,
+        b: PIN,
+        c: PIN,
+        ..Setup::default()
+    }
+    .build();
+    let before = f.files();
+    let failure = || {
+        Ok(ProcessOutput {
+            status: Some(101),
+            stdout: String::new(),
+            stderr: "the last add failed".into(),
+        })
+    };
+    f.stop_add_for("c", failure);
+    let result = f.change(member("upgrade", &["a"], "1.1.0"));
+    assert_eq!(error(&result), "the last add failed");
+    assert_eq!(f.added(), ["a", "b", "c"]);
+    assert_eq!(f.files(), before);
+}
+
+#[test]
+fn real_cargo_leaves_other_entries_out_of_the_review() {
+    let install = json!({"action":"add","destination":"member","name":"sample","members":["b"],"kind":"normal","version":"1.1.0"});
+    for (case, shared_req, a, b, msg) in [
+        // Another line is another copy of the crate.
+        (
+            "another line",
+            "",
+            "sample = '1.0'\n",
+            "sample = '=2.0.0'\n",
+            member("upgrade", &["a"], "1.1.0"),
+        ),
+        ("a direct install", "sample = '1.0'\n", PIN, "", install),
+        (
+            "a workspace update",
+            "sample = '=1.0.0'\n",
+            INHERIT,
+            PIN,
+            shared("1.1.0"),
+        ),
+    ] {
+        let mut f = Setup {
+            shared: shared_req,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        let summary = plan["summary"].as_str().unwrap();
+        assert!(!summary.contains("Also updates"), "{case}: {summary}");
+        assert!(!summary.contains("stays as it is"), "{case}: {summary}");
     }
 }
 
