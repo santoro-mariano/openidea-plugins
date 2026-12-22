@@ -927,3 +927,61 @@ fn compatible_versions() {
         assert_eq!(changes::same_line(&parse(&a), &parse(&b)), same, "{a} {b}");
     }
 }
+
+#[test]
+fn member_update_past_the_requirement() {
+    let update = |kind: &str| json!({"action":"update","name":"sample","version":"2.0.0","kind":kind,"members":["a"]});
+    let shared = fixture();
+    let err = preview(&shared, &mut Panel::default(), update("normal")).unwrap_err();
+    assert_eq!(
+        err,
+        "Change this shared requirement in the workspace Cargo.toml."
+    );
+    drop(shared);
+
+    let with = |manifest: &str, field: &str, value: &str| {
+        let h = fixture();
+        h.add_file("a/Cargo.toml", manifest);
+        let mut m = metadata();
+        m["packages"][0]["dependencies"][0][field] = json!(value);
+        process(&h, m, false);
+        h
+    };
+    for (manifest, field, value, expected) in [
+        (
+            "[dependencies]\ns={package='sample',version='1'}\n",
+            "rename",
+            "s",
+            "Cannot replace a path, Git or renamed dependency",
+        ),
+        (
+            "[target.'cfg(unix)'.dependencies]\nsample='1'\n",
+            "target",
+            "cfg(unix)",
+            "Edit target-specific dependencies in Cargo.toml",
+        ),
+    ] {
+        let h = with(manifest, field, value);
+        let err = preview(&h, &mut Panel::default(), update("normal")).unwrap_err();
+        assert_eq!(err, expected);
+    }
+
+    let h = with("[dev-dependencies]\nsample='1'\n", "kind", "dev");
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, update("dev")).unwrap();
+    assert_eq!(
+        h.process_runs().last().unwrap().args,
+        ["add", "sample@2.0.0", "--dev", "-p", "a", "--dry-run"]
+    );
+    assert!(
+        plan["preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("$ cargo update -p sample --precise 2.0.0")
+    );
+    // The fake Cargo resolves nothing, so the chosen version is not locked.
+    assert_eq!(
+        apply(&h, &mut p, &plan).unwrap()["error"],
+        "Cargo locked no sample version compatible with 2.0.0."
+    );
+}
