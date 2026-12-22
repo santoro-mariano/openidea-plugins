@@ -113,6 +113,10 @@ struct Entry {
     installed: String,
     /// The user chose it. Another one has to change too, or may block the change.
     asked: bool,
+    /// How many members inherit it, for the workspace declaration.
+    inheritors: usize,
+    /// The requirement written instead, when the old one excludes the version.
+    rewritten: Option<String>,
 }
 impl Entry {
     fn own(d: &Dependency) -> Self {
@@ -121,6 +125,8 @@ impl Entry {
             requirement: d.req.clone(),
             installed: d.version.clone(),
             asked: true,
+            inheritors: 0,
+            rewritten: None,
         }
     }
     fn workspace(d: &Declaration) -> Self {
@@ -129,7 +135,13 @@ impl Entry {
             requirement: d.req.clone(),
             installed: d.version.clone(),
             asked: true,
+            inheritors: d.inheritors.len(),
+            rewritten: None,
         }
+    }
+    /// A `=` or `~` that several members share and this change replaces.
+    fn shared_pin(&self) -> bool {
+        self.rewritten.is_some() && self.inheritors > 1 && !operator(&self.requirement).is_empty()
     }
 }
 
@@ -447,8 +459,11 @@ impl Plan {
                         && !d.version.is_empty()
                         && !d.version.contains(',') =>
                 {
-                    self.shared_update(info, d, version)?;
-                    effect.entries.push(Entry::workspace(d));
+                    let rewritten = self.shared_update(info, d, version)?;
+                    effect.entries.push(Entry {
+                        rewritten,
+                        ..Entry::workspace(d)
+                    });
                     self.effect = Some(effect);
                     review.summary = "Update Cargo.lock for ".to_owned()
                         + &d.inheritors.iter().cloned().collect::<Vec<_>>().join(", ");
@@ -577,7 +592,8 @@ impl Plan {
     }
     /// Judges a change by the effect its builder recorded, the lockfile and the
     /// workspace, never by the request: it is quick only when nothing goes back,
-    /// leaves its compatibility line or reaches a member that was not asked for.
+    /// leaves its compatibility line, reaches a member that was not asked for or
+    /// replaces a pin that several members share.
     fn judge(&mut self, info: &Workspace) -> Outcome<()> {
         let Some(effect) = &self.effect else {
             return Ok(());
@@ -605,6 +621,7 @@ impl Plan {
         self.quick = new.pre.is_empty()
             && effect.entries.iter().all(|e| {
                 e.asked
+                    && !e.shared_pin()
                     && plain(&e.requirement)
                     && semver::Version::parse(&e.installed)
                         .is_ok_and(|v| same_line(&v, &new) && not_newer(&v))
@@ -641,14 +658,21 @@ impl Plan {
         }
         Ok(())
     }
-    fn shared_update(&mut self, info: &Workspace, d: &Declaration, version: &str) -> Outcome<()> {
+    /// Moves the workspace's version and returns the requirement it had to write.
+    fn shared_update(
+        &mut self,
+        info: &Workspace,
+        d: &Declaration,
+        version: &str,
+    ) -> Outcome<Option<String>> {
         let Some(requirement) = new_requirement(&d.req, version)? else {
             self.commands
                 .push(precise(&format!("{}@{}", d.name, d.version), version));
-            return Ok(());
+            return Ok(None);
         };
         self.edit(info, ROOT, |doc| set_requirement(doc, &d.key, &requirement))?;
-        self.lock_later(&d.name, version)
+        self.lock_later(&d.name, version)?;
+        Ok(Some(requirement))
     }
     /// Changes the chosen entries together, whatever their order. `cargo add`
     /// gives an own entry its requirement and choices. An inherited one keeps

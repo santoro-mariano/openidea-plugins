@@ -126,12 +126,67 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
         root: "1",
         ..World::default()
     };
+    let shares = |root: &'static str, b: Entry| World {
+        root,
+        a: Some((SHARED, &["1.0.0"])),
+        b,
+        ..World::default()
+    };
+    let also: Entry = Some((SHARED, &["1.0.0"]));
     let mut other_key = inherit("1.2.0");
     other_key["key"] = json!("other");
     vec![
         ("shared compatible", shared_one, shared("1.2.0"), true),
         ("shared breaking", shared_one, shared("2.0.0"), false),
         ("shared older", shared_one, shared("1.0.0"), false),
+        (
+            "exact pin of two members",
+            shares("=1.0.0", also),
+            shared("1.1.0"),
+            false,
+        ),
+        (
+            "tilde pin of two members",
+            shares("~1.0", also),
+            shared("1.1.0"),
+            false,
+        ),
+        (
+            "exact pin of one member",
+            shares("=1.0.0", None),
+            shared("1.1.0"),
+            true,
+        ),
+        (
+            "tilde pin of one member",
+            shares("~1.0", None),
+            shared("1.1.0"),
+            true,
+        ),
+        (
+            "tilde pin that admits the version",
+            shares("~1", also),
+            shared("1.1.0"),
+            true,
+        ),
+        (
+            "plain requirement of two members",
+            shares("1.0", also),
+            shared("1.1.0"),
+            true,
+        ),
+        (
+            "a member's own exact pin",
+            with("=1.1.0"),
+            change("upgrade", &["a"], "1.2.0"),
+            true,
+        ),
+        (
+            "a member's own tilde pin",
+            with("~1.1"),
+            change("upgrade", &["a"], "1.2.0"),
+            true,
+        ),
         ("update", direct, change("update", &["a"], "1.2.0"), true),
         ("upgrade", direct, change("upgrade", &["a"], "1.2.0"), true),
         (
@@ -543,6 +598,22 @@ fn own_and_inherited_entries_change_together() {
             }
         }
     }
+}
+
+#[test]
+fn a_shared_pin_asks_for_the_workspace_change_and_then_the_review() {
+    let h = World {
+        root: "=1.0.0",
+        a: Some((SHARED, &["1.0.0"])),
+        b: Some((SHARED, &["1.0.0"])),
+        ..World::default()
+    }
+    .build();
+    let mut p = Panel::default();
+    let reply = preview(&h, &mut p, change("update", &["a"], "1.1.0")).unwrap();
+    assert_eq!(reply["sharedRequirement"], true);
+    let plan = preview(&h, &mut p, shared("1.1.0")).unwrap();
+    assert_eq!(plan["quick"], false);
 }
 
 #[test]
