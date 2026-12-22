@@ -6,10 +6,10 @@ program it invokes. Install Cargo on the project host and make sure OpenIDEA
 can find it on PATH.
 
 Grant `project.read` and `process:cargo` to load the workspace. Cargo can
-modify manifests and the lockfile when you confirm a command. Allow
+modify manifests and the lockfile when you apply a change. Allow
 `net:crates.io` for search, details and update checks. Allow `project.write`
-for confirmed manifest edits made by the plugin, including workspace
-declarations and member inheritance.
+for manifest edits made by the plugin, including workspace declarations and
+member inheritance, for Undo and for restoring files after a failed change.
 
 ## Authors and publishers
 
@@ -66,6 +66,9 @@ picker keeps installed releases visible. Releases with missing dates are
 otherwise hidden. **Update all** is disabled while filtering. This filters
 suggestions only. Cargo can still resolve newer versions, including transitive
 dependencies, so review the proposed changes before applying them.
+While a cooldown is set, no change applies in one click: each one opens
+[the review](#review-cargo-changes). A setting that cannot be read, such as a
+malformed cutoff date, counts as set.
 
 When Cargo resolves a version, the dependency list shows that version even
 during a cooldown. The workspace header also shows the declared requirement.
@@ -90,10 +93,15 @@ arrows. Search or select a member to narrow the list. Cargo respects existing
 version requirements, so pinned versions may stay unchanged. Applying the
 preview updates Cargo.lock, which can affect other workspace members.
 
-In **Workspace** or an individual package, click the blue **↑ version**
-beside the crate name to preview an update. Hover over a dependency or focus it with the keyboard
-to reveal the trash button. Both actions require confirmation. Select the
-crate name to review details or choose between multiple declarations.
+In **Workspace** or an individual package, click the **↑ version** beside the
+crate name to update:
+
+- A blue arrow is a compatible version and applies at once.
+- An amber arrow is a breaking version and opens the review first.
+
+Hover over a dependency or focus it with the keyboard to reveal the trash
+button. Removing always asks first. Select the crate name to see details or
+choose between multiple declarations.
 Choose a version to see its feature checkboxes. Dimmed features are already
 enabled by the manifest or the selected defaults. Clear Default features to
 choose those flags individually. Remove explicit features in Cargo.toml.
@@ -112,19 +120,75 @@ features are declared on those members. Standalone packages have no arrow.
 
 Update adjusts the member requirement, preserving exact pins. For inherited
 dependencies it updates the workspace lockfile within the shared requirement.
-Change shared requirements in the root manifest. Remove affects only the
-selected members.
+Remove affects only the selected members.
+
+To move a shared dependency past its requirement, such as to a breaking
+version:
+
+1. Select **Workspace**. A member view refuses this update.
+2. Select the crate and choose the version.
+3. Select **Update lockfile**, then apply the review if one opens.
+
+The plugin writes the new version in the root manifest, keeping an `=` pin,
+for every member that inherits it. When you update a version, Cargo.lock gets
+the one you picked, or the change fails.
 
 ## Review Cargo changes
 
-OpenIDEA opens **Review Cargo changes** over the editor. Select a changed
-file to inspect the numbered diff. Green lines with a plus sign are additions.
-Red lines with a minus sign are removals. **Cancel**, Escape, and the window
-close button discard the preview. Confirming writes the proposed manifest
-edits and runs Cargo when needed to resolve the lockfile.
-If Cargo fails, the plugin restores those manifest edits unless the files
-changed again. Other actions preview Cargo commands with `--dry-run`.
-Apply runs those commands in sequence. Earlier commands can succeed even if
-a later one fails. Review the diff before retrying.
+Compatible updates, new installs, feature changes and **Add to workspace**
+apply in one click. The footer then says what changed, and names other members
+that moved with it. Versions are compatible when they share a major version
+(for `0.x`, the minor; for `0.0.x`, the patch).
+
+OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
+
+| Change | Opens the review when |
+| --- | --- |
+| Removal | Always, from members or the workspace |
+| Workspace members | Always |
+| **Update all** | Always |
+| New version | It is breaking or a pre-release |
+| Older version | It goes back from the installed version, or from a compatible one in Cargo.lock |
+| Install in a member without the crate | It would move another compatible version in Cargo.lock |
+| Requirement | It is a list, a wildcard or a `<` or `>` range |
+| Setting a version | There is no Cargo.lock, or no single installed version to replace |
+| Any change | A [release cooldown](#release-cooldown) is set |
+
+In the review, select a changed file to inspect the numbered diff. Green lines
+with a plus sign are additions. Red lines with a minus sign are removals.
+**Cancel**, Escape, and the window close button discard the preview. Confirming
+writes the proposed manifest edits and runs Cargo when needed to resolve the
+lockfile. A change that edits no manifest shows its Cargo commands, run with
+`--dry-run`.
+
+## If a change fails
+
+The plugin puts back every file the change wrote, Cargo.lock included, and
+shows the error. The message also names what it could not put back:
+
+- A file you edited by hand while the change ran, if Cargo was not writing it.
+  Your edit stays.
+- A file it cannot write, for example without `project.write`.
+- A Cargo.lock that did not exist before. It stays.
+
+Do not edit Cargo.lock, or a manifest Cargo is writing, while a change runs.
+The plugin cannot tell that edit from Cargo's own and overwrites it.
+
+## Undo a change
+
+After a change applies, **Undo** appears in the footer. It writes the earlier
+text back to the manifests and Cargo.lock that the change touched, without
+running Cargo. It covers only the last change that applied, and works once. A
+failed change does not replace it.
+
+Undo is refused, and writes nothing, if one of those files or Cargo.lock has
+changed since or has unsaved edits.
+
+The footer explains why when Undo is not offered:
+
+- The change created Cargo.lock.
+- No file changed.
+- The before and after copies of the files exceed 4 MiB.
+- The plugin could not save them.
 
 [Back to the plugin catalog](../README.md)
