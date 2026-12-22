@@ -75,6 +75,16 @@ impl Change {
             Self::Declares { .. } | Self::CargoPicks => &[],
         }
     }
+    /// Whether the plan does what a change of this kind has to do.
+    fn is_complete(&self, plan: &Plan) -> bool {
+        match self {
+            Self::Installs { entries, gains, .. } => !(entries.is_empty() && gains.is_empty()),
+            Self::Expects { gains, .. } => !gains.is_empty(),
+            Self::Declares { .. } => plan.commands.is_empty() && plan.edits.keys().eq([ROOT]),
+            Self::Stays { entries } => !entries.is_empty(),
+            Self::CargoPicks => false,
+        }
+    }
     fn gains(&self) -> &[String] {
         match self {
             Self::Installs { gains, .. } | Self::Expects { gains, .. } => gains,
@@ -663,17 +673,12 @@ impl Plan {
             return Ok(String::new());
         };
         let name = self.name.as_str();
+        let (entries, gains) = (change.entries(), change.gains());
+        let complete = change.is_complete(self);
         let Some(version) = change.version() else {
-            self.quick = match change {
-                Change::Stays { entries } => entries.iter().all(|e| plain(&e.requirement)),
-                Change::Installs { .. }
-                | Change::Expects { .. }
-                | Change::Declares { .. }
-                | Change::CargoPicks => false,
-            };
+            self.quick = complete && entries.iter().all(|e| plain(&e.requirement));
             return Ok(String::new());
         };
-        let (entries, gains) = (change.entries(), change.gains());
         let (Ok(new), Some(lock)) = (semver::Version::parse(version), info.files.get(LOCK)) else {
             return Ok(String::new());
         };
@@ -687,7 +692,8 @@ impl Plan {
             .filter(|(v, _)| v.cmp_precedence(&new) != Ordering::Equal)
             .map(|(_, text)| text.as_str())
             .collect();
-        self.quick = new.pre.is_empty()
+        self.quick = complete
+            && new.pre.is_empty()
             && entries.iter().all(|e| {
                 e.asked
                     && !e.shared_pin()
@@ -1440,5 +1446,110 @@ mod tests {
             ["Could not restore Cargo.lock. It changed during apply."]
         );
         assert_eq!(project.read_file(LOCK).unwrap(), "edited by hand\n");
+    }
+
+    /// Judges a plan for `sample`, which `a` uses at 1.0.0.
+    fn quick(plan: Plan) -> bool {
+        let h = MockHost::install().with_capabilities(&["project.read", "process:cargo"]);
+        h.set_project_root(Some("/project"));
+        h.add_file(ROOT, "[workspace]\nmembers = ['a']\n");
+        h.add_file("a/Cargo.toml", "[dependencies]\nsample = '1'\n");
+        let source = "registry+https://github.com/rust-lang/crates.io-index";
+        h.add_file(
+            LOCK,
+            &format!(
+                "[[package]]\nname = 'a'\nversion = '0.1.0'\ndependencies = ['sample']\n[[package]]\nname = 'sample'\nversion = '1.0.0'\nsource = '{source}'\n"
+            ),
+        );
+        let metadata = json!({"workspace_root":"/project","workspace_members":["a"],"resolve":null,"packages":[
+            {"id":"a","name":"a","version":"0.1.0","manifest_path":"/project/a/Cargo.toml","dependencies":[
+                {"name":"sample","source":source,"req":"^1","features":[],"optional":false,"uses_default_features":true}]}]})
+        .to_string();
+        h.on_process("cargo", move |_, _| {
+            Ok(openidea_plugin::ProcessOutput {
+                status: Some(0),
+                stdout: metadata.clone(),
+                stderr: String::new(),
+            })
+        });
+        let info = Workspace::load(&h.invocation().project().unwrap()).unwrap();
+        let mut plan = Plan {
+            name: "sample".into(),
+            ..plan
+        };
+        plan.judge(&info, &BTreeSet::new()).unwrap();
+        plan.quick
+    }
+    fn entry() -> Entry {
+        Entry {
+            member: Some("a".into()),
+            requirement: "^1".into(),
+            installed: "1.0.0".into(),
+            asked: true,
+            inheritors: 0,
+            rewritten: None,
+        }
+    }
+    fn records(change: Change) -> Plan {
+        Plan {
+            change: Some(change),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn an_incomplete_record_opens_the_review() {
+        let version = || "1.0.0".to_owned();
+        let installs = |entries, gains| {
+            records(Change::Installs {
+                version: version(),
+                entries,
+                gains,
+            })
+        };
+        let expects = |gains| {
+            records(Change::Expects {
+                version: version(),
+                declaration: entry(),
+                gains,
+            })
+        };
+        let member = || vec!["b".to_owned()];
+        let stays = |entries| records(Change::Stays { entries });
+        assert!(quick(installs(vec![entry()], vec![])));
+        assert!(quick(installs(vec![], member())));
+        assert!(quick(expects(member())));
+        assert!(quick(stays(vec![entry()])));
+        let wrong: Vec<_> = [
+            ("nothing recorded", Plan::default()),
+            ("Installs", installs(vec![], vec![])),
+            ("Expects", expects(vec![])),
+            ("Stays", stays(vec![])),
+            ("CargoPicks", records(Change::CargoPicks)),
+        ]
+        .into_iter()
+        .filter_map(|(kind, plan)| quick(plan).then_some(kind))
+        .collect();
+        assert_eq!(wrong, [""; 0]);
+    }
+
+    #[test]
+    fn a_declaration_that_does_more_opens_the_review() {
+        let declares = |paths: &[&str], commands| Plan {
+            edits: paths
+                .iter()
+                .map(|path| (path.to_string(), String::new()))
+                .collect(),
+            commands,
+            ..records(Change::Declares {
+                version: "1.0.0".into(),
+            })
+        };
+        assert!(quick(declares(&[ROOT], vec![])));
+        assert!(!quick(declares(&[], vec![])), "no edit");
+        assert!(!quick(declares(&["a/Cargo.toml"], vec![])), "a member");
+        assert!(!quick(declares(&[ROOT, "a/Cargo.toml"], vec![])), "both");
+        let command = words(&["update", "-p", "sample"]);
+        assert!(!quick(declares(&[ROOT], vec![command])), "a command");
     }
 }

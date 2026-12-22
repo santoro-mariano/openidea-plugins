@@ -283,6 +283,12 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
             false,
         ),
         (
+            "add without version, also where it is",
+            direct,
+            change("add", &["a", "b"], ""),
+            false,
+        ),
+        (
             "install directly, the locked one",
             shared_one,
             change("add", &["b"], "1.1.0"),
