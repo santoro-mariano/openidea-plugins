@@ -43,7 +43,7 @@ fn place(d: &Dependency) -> Place {
     (member, kind, d.target.clone(), d.key.clone())
 }
 /// An entry as it was before a change.
-struct Before {
+struct WatchedEntry {
     /// What to call it.
     label: String,
     requirement: String,
@@ -52,7 +52,7 @@ struct Before {
 /// The versions from before a change, to say afterwards what moved.
 #[derive(Default)]
 struct Watched {
-    entries: BTreeMap<Place, Before>,
+    entries: BTreeMap<Place, WatchedEntry>,
     /// The versions dependencies of dependencies use, when the graph is known.
     deeper: Option<BTreeSet<String>>,
     /// The review said that those move.
@@ -1252,7 +1252,7 @@ impl Plan {
         let workspace = change.entries().iter().any(|e| e.member.is_none());
         for d in &info.deps {
             if d.name == *name && d.registry && (workspace || !change.selects(d)) {
-                let before = Before {
+                let before = WatchedEntry {
                     label: label(d)?,
                     requirement: d.req.clone(),
                     versions: d.version.clone(),
@@ -1564,12 +1564,13 @@ impl Plan {
     /// Says which of the watched entries got another version. A workspace that
     /// cannot be read any more is no error, since the change is done.
     ///
-    /// Two entries of one crate in one section share a list when the graph is known,
-    /// so a swap between them is not seen. Without the graph an equal list does not prove that the
-    /// entry stayed, and nothing is said. A change of source at the same version
-    /// is not named. With two patches of one crate the review can miss a member.
-    /// An entry that a patch supplies, and that is off or has no graph, can still
-    /// be named with another entry's version when its requirement admits that one.
+    /// Two entries of one crate in one section share a list when the graph is
+    /// known, so a swap between them is not seen. Without the graph an equal list
+    /// does not prove that the entry stayed, and nothing is said. A change of
+    /// source at the same version is not named. With two patches of one crate the
+    /// review can miss a member. An entry that a patch supplies, and that is off or
+    /// has no graph, can still be named with another entry's version when its
+    /// requirement admits that one.
     fn moved_entries(&self, project: &host::Project) -> String {
         match &self.change {
             Some(
