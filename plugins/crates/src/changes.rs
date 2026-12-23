@@ -1468,7 +1468,8 @@ impl Plan {
         let mut written = BTreeSet::new();
         let mut output = String::new();
         // What Cargo may have written: the lockfile once a command has started,
-        // and a manifest once a command that names it has.
+        // also one of the check at the end, and a manifest once a command that
+        // names it has.
         let mut cargos = BTreeSet::new();
         let result: Outcome<()> = (|| {
             for (path, content) in &self.edits {
@@ -1495,7 +1496,7 @@ impl Plan {
                     (Err(failure), _) => return Err(failure.into()),
                 }
             }
-            self.settle(project, task, &mut output)
+            self.settle(project, task, &mut cargos, &mut output)
         })();
         let mut error = result.err();
         if let Some(reason) = &mut error {
@@ -1616,10 +1617,12 @@ impl Plan {
     /// Makes sure that every entry that was promised the chosen version has it.
     /// Cargo may have locked another one that the requirement admits: that one is
     /// moved once, when it is a version the review was about. Fails otherwise.
+    /// Adds the lockfile to `cargos` when it runs a command.
     fn settle(
         &self,
         project: &host::Project,
         task: &host::Task,
+        cargos: &mut BTreeSet<&str>,
         output: &mut String,
     ) -> Outcome<()> {
         let Some((change, new)) = self.change.as_ref().and_then(|c| Some((c, c.target()?))) else {
@@ -1654,6 +1657,7 @@ impl Plan {
                 if let Some(from) = from {
                     let spec = package_spec(Some(&lock), name, &from.to_string());
                     let cmd = precise(&spec, &new.to_string());
+                    cargos.insert(LOCK);
                     output.push_str(&run(project, &cmd, task)?);
                     moved.insert(from.clone());
                     (versions, lock) = read()?;
@@ -2051,6 +2055,46 @@ mod tests {
             ["Could not restore Cargo.lock. It changed during apply."]
         );
         assert_eq!(project.read_file(LOCK).unwrap(), "edited by hand\n");
+    }
+
+    #[test]
+    fn a_lockfile_the_final_check_only_read_stays_as_edited() {
+        let edited = "# edited by hand\n";
+        let h = MockHost::install().with_capabilities(&["project.read", "project.write"]);
+        h.set_project_root(Some("/project"));
+        h.add_file(LOCK, edited);
+        let plan = Plan {
+            name: "sample".into(),
+            before: Files::from([(LOCK.into(), "before\n".into())]),
+            change: Some(Change::Installs {
+                version: "1.1.0".into(),
+                entries: vec![],
+                gains: vec!["a".into()],
+            }),
+            uses: vec![Use {
+                member: "a".into(),
+                package: "0.1.0".into(),
+                requirement: "=1.1.0".into(),
+                promised: true,
+                sources: BTreeSet::new(),
+            }],
+            ..Default::default()
+        };
+        let project = h.invocation().project().unwrap();
+        let task = host::begin_task("Apply", false);
+        let mut cargos = BTreeSet::new();
+        let checked = plan.settle(&project, &task, &mut cargos, &mut String::new());
+        assert_eq!(
+            checked.unwrap_err(),
+            "Cargo locked no sample version compatible with 1.1.0."
+        );
+        assert!(cargos.is_empty());
+        let problems = plan.restore(&project, &BTreeSet::new(), &cargos, &task);
+        assert_eq!(
+            problems,
+            ["Could not restore Cargo.lock. It changed during apply."]
+        );
+        assert_eq!(project.read_file(LOCK).unwrap(), edited);
     }
 
     /// A workspace whose members use `sample`: member, requirement and versions.

@@ -2994,6 +2994,40 @@ fn real_cargo_installs_beside_another_crate_for_one_target() {
     assert!(disk(&f.host, "a/Cargo.toml").contains(table));
 }
 
+/// The entry admits the version, so no command changes it. The check afterwards
+/// moves the crate, and the patch then takes its place.
+#[test]
+fn real_cargo_restores_the_lockfile_that_the_final_check_moved() {
+    for b in [
+        "smp = { package = 'sample', version = '1' }\n",
+        "[target.'cfg(all())'.dependencies]\nsample = '1'\n",
+    ] {
+        for (late, expected) in [
+            (false, "Cargo kept sample 1.0.0 for b, not 1.1.0."),
+            (true, "failed late"),
+        ] {
+            let mut f = Setup {
+                b,
+                lock: "1.2.0",
+                ..Setup::default()
+            }
+            .build();
+            f.add_patch("1.0.0");
+            f.cargo(&["tree"]);
+            assert_eq!(f.versions_of("b"), ["1.2.0"]);
+            if late {
+                f.fail_late("update", "1.1.0");
+            }
+            let before = f.files();
+            let result = f.change(member("add", &["b"], "1.1.0"));
+            assert_eq!(error(&result), expected, "{b}");
+            let command = "update -p sample@1.2.0 --precise 1.1.0";
+            assert_eq!(f.commands(), [command], "{b}");
+            assert_eq!(f.files(), before, "{b}");
+        }
+    }
+}
+
 /// What an update to 1.1.0 needs when a fork of the crate is there too.
 struct Beside {
     case: &'static str,
