@@ -3237,3 +3237,96 @@ fn real_cargo_moves_the_crate_first_beside_a_git_fork_that_fits() {
     call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
     assert_eq!(f.files(), before);
 }
+
+/// The next resolve picks the patch for every entry that admits it.
+#[test]
+fn real_cargo_names_the_entries_that_a_patch_can_take() {
+    let update = || member("upgrade", &["b"], "2.1.0");
+    for (a, listed, takes) in [
+        ("sample = '1.0'\n", true, "1.2.0"),
+        ("sample = '1.0'\n", false, "1.2.0"),
+        ("sample = '*'\n", true, "1.2.0"),
+        ("sample = '=1.0.0'\n", true, ""),
+        ("sample = '~1.0.0'\n", true, ""),
+        ("sample = '>=1, <1.2'\n", true, ""),
+    ] {
+        let mut f = Setup {
+            a,
+            b: "sample = '2.0'\n",
+            ..Setup::default()
+        }
+        .build();
+        f.cargo(&["update", "-p", "sample@2.1.0", "--precise", "2.0.0"]);
+        f.add_patch("1.2.0");
+        if listed {
+            f.cargo(&["tree"]);
+        }
+        let case = format!("{a}{listed} {:?}", f.versions_of("a"));
+        let plan = preview(&f.host, &mut f.panel, update()).unwrap();
+        assert_eq!(plan["quick"], false, "{case}");
+        let summary = plan["summary"].as_str().unwrap();
+        let named = summary == "Cargo may also move sample in a.";
+        assert_eq!(named, !takes.is_empty(), "{case}: {summary}");
+        assert!(named || summary.is_empty(), "{case}: {summary}");
+        let before = f.versions_of("a");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{case}: {result}");
+        let after = f.versions_of("a");
+        if takes.is_empty() {
+            assert_eq!(after, before, "{case}");
+        } else {
+            assert_eq!(after, [takes], "{case}");
+        }
+    }
+}
+
+/// The dev entry shares the version that the others leave.
+#[test]
+fn real_cargo_names_an_entry_on_the_version_that_is_left() {
+    let mut f = Setup {
+        a: "sample = '*'\n[dev-dependencies]\nsample = '>=1'\n",
+        b: "sample = '>=1, <=2'\n",
+        ..Setup::default()
+    }
+    .build();
+    f.cargo(&["update", "-p", "sample@2.1.0", "--precise", "2.0.0"]);
+    assert_eq!(f.locked(), ["2.0.0"]);
+    let msg = member("upgrade", &["a", "b"], "1.1.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    let summary = plan["summary"].as_str().unwrap();
+    let named = "Cargo may also move sample in a (dev-dependencies).";
+    assert!(summary.ends_with(named), "{summary}");
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.1.0"]);
+}
+
+/// The fork is on the new line, and the crates.io package on the old one.
+#[test]
+fn real_cargo_leaves_an_open_range_beside_a_fork() {
+    let open = "sample = '>=1'\n";
+    let mut f = Setup {
+        a: open,
+        b: open,
+        c: FORK,
+        fork: "2.1.0",
+        ..Setup::default()
+    }
+    .build();
+    let newest = format!("{REG}#sample@2.1.0");
+    f.cargo(&["update", "-p", &newest, "--precise", "1.0.0"]);
+    let msg = member("upgrade", &["a"], "2.0.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    let summary = plan["summary"].as_str().unwrap();
+    assert!(
+        summary.ends_with("Cargo may also move sample in b."),
+        "{summary}"
+    );
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert!(f.commands()[0].starts_with("add "), "{:?}", f.commands());
+    assert_eq!(f.versions_of("a"), ["2.0.0"]);
+    assert_eq!(f.versions_of("b"), ["1.0.0"]);
+}

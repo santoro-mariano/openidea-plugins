@@ -342,12 +342,18 @@ fn packages_named(
         .collect()
 }
 
-/// Whether a patch can replace the crate when Cargo resolves next: the root
-/// manifest names it under `[patch]`, for any source, or Cargo.lock lists it as
-/// unused. A patch that is only in Cargo's configuration file is not seen until
-/// Cargo.lock lists it. A change can then apply at once, and when Cargo keeps
-/// another version the check after it fails and every file is restored.
-pub fn patched(info: &Workspace, name: &str) -> Outcome<bool> {
+/// The patches that can replace a crate when Cargo resolves next.
+pub struct Patches {
+    /// The root manifest names the crate under `[patch]`, for any source.
+    pub named: bool,
+    /// The versions Cargo.lock lists as patches that no package uses.
+    pub unused: Vec<String>,
+}
+/// Finds the patches of the crate. One that is only in Cargo's configuration file
+/// is not seen until Cargo.lock lists it. A change can then apply at once, and
+/// when Cargo keeps another version the check after it fails and every file is
+/// restored.
+pub fn patched(info: &Workspace, name: &str) -> Outcome<Patches> {
     let root = parse(&info.files[ROOT])?;
     let sources = root.get("patch").and_then(Item::as_table_like);
     let named = sources
@@ -358,16 +364,17 @@ pub fn patched(info: &Workspace, name: &str) -> Outcome<bool> {
         .any(|(key, entry)| {
             key == name || entry.get("package").and_then(Item::as_str) == Some(name)
         });
-    let Some(lock) = info.lockfile()? else {
-        return Ok(named);
-    };
-    let unused = lock.get("patch").and_then(|patch| patch.get("unused"));
-    let unused = unused.and_then(Item::as_array_of_tables);
-    Ok(named
-        || unused.is_some_and(|unused| {
-            let mut names = unused.iter().filter_map(|p| p.get("name")?.as_str());
-            names.any(|unused| unused == name)
-        }))
+    let lock = info.lockfile()?;
+    let unused = lock.and_then(|lock| lock.get("patch")?.get("unused")?.as_array_of_tables());
+    let unused = unused.into_iter().flat_map(|unused| unused.iter());
+    let text = |p: &toml_edit::Table, key| Some(p.get(key)?.as_str()?.to_owned());
+    let unused = unused
+        .filter(|p| text(p, "name").as_deref() == Some(name))
+        .map(|p| text(p, "version").unwrap_or_default());
+    Ok(Patches {
+        named,
+        unused: unused.collect(),
+    })
 }
 
 /// Cargo.lock of these files, parsed on first use. An unreadable one is not kept,

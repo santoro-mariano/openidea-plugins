@@ -322,7 +322,9 @@ impl Fate {
 type Others<'a> = Vec<(&'a Dependency, Fate)>;
 
 /// The crates.io entries of the crate that nobody selected, in every member and
-/// section, with what the change means for each. Leaves out those it does not touch.
+/// section, with what the change means for each. Leaves out those that are known
+/// to stay: on another version than the selected ones, or on the new one, and with
+/// no patch that Cargo could give them.
 fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Others<'a>> {
     let Some(new) = change.target() else {
         return Ok(vec![]);
@@ -332,6 +334,18 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
     let locked = match info.lockfile()? {
         Some(lock) => locked(lock, name),
         None => vec![],
+    };
+    // Every version a selected entry is on, also one with a new requirement.
+    let chosen: Vec<_> = change
+        .entries()
+        .iter()
+        .flat_map(|e| admitted(&e.requirement, &e.installed))
+        .collect();
+    let patches = patched(info, name)?;
+    let patch_fits = |requirement: &str| {
+        // A patch that Cargo.lock does not know yet can have any version.
+        patches.named && patches.unused.is_empty()
+            || !admitted(requirement, &patches.unused.join(", ")).is_empty()
     };
     let mut others = vec![];
     for d in &info.deps {
@@ -346,7 +360,13 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
         let fate = if versions.is_empty() {
             Fate::Unclear
         } else if old.peek().is_none() {
-            continue;
+            let free = versions.iter().any(|v| chosen.contains(v))
+                && admits(&d.req, &new)
+                && !versions.iter().any(|v| v.cmp_precedence(&new).is_eq());
+            if !free && !patch_fits(&d.req) {
+                continue;
+            }
+            Fate::MayMove
         } else if !admits(&d.req, &new) {
             Fate::Blocks {
                 on_line: old.any(|v| same_line(v, &new)),
@@ -1059,7 +1079,10 @@ impl Plan {
         let mut held = locked(lock, &self.name);
         held.retain(|v| same_line(v, &new));
         let patch = match change {
-            Change::Installs { .. } | Change::Expects { .. } => patched(info, &self.name)?,
+            Change::Installs { .. } | Change::Expects { .. } => {
+                let patches = patched(info, &self.name)?;
+                patches.named || !patches.unused.is_empty()
+            }
             // Cargo resolves no new version for these.
             Change::Declares { .. } | Change::Stays { .. } | Change::CargoPicks => false,
         };
@@ -2066,7 +2089,7 @@ mod tests {
                 "2.0.0",
                 Some("2.0.0"),
                 &[("a", "^1", "1.0.0"), ("b", ">=1", "1.0.0")],
-                None,
+                Some(("b", Fate::MayMove)),
             ),
             (
                 "another version is there for it",
