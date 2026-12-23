@@ -1564,8 +1564,8 @@ impl Plan {
     /// Says which of the watched entries got another version. A workspace that
     /// cannot be read any more is no error, since the change is done.
     ///
-    /// Two entries of one crate in one section share a list, so a swap between
-    /// them is not seen. Without the graph an equal list does not prove that the
+    /// Two entries of one crate in one section share a list when the graph is known,
+    /// so a swap between them is not seen. Without the graph an equal list does not prove that the
     /// entry stayed, and nothing is said. A change of source at the same version
     /// is not named. With two patches of one crate the review can miss a member.
     /// An entry that a patch supplies, and that is off or has no graph, can still

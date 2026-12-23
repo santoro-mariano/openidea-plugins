@@ -3694,3 +3694,86 @@ fn real_cargo_names_the_version_of_one_key_of_two() {
         "Also moved sample to 1.1.0 in b. Cargo may have moved sample in b."
     );
 }
+
+/// The entry of `c` was edited after Cargo.lock was written, so nobody knows its
+/// version. A change that promises none says so too.
+#[test]
+fn real_cargo_reports_a_move_after_features_and_an_inherit() {
+    let own = "sample = '1.0'\n";
+    let mut features = member("add", &["a"], "");
+    features["features"] = json!(["extra"]);
+    for (shared, a, msg) in [
+        ("", own, features),
+        (own, INHERIT, inherit(&["b"], "1.0.0")),
+    ] {
+        let case = format!("{a}{msg}");
+        let mut f = Setup {
+            shared,
+            a,
+            c: "sample = '1'\n",
+            ..Setup::default()
+        }
+        .build();
+        let text = disk(&f.host, "c/Cargo.toml").replace("'1'", "'2'");
+        f.host.add_file("c/Cargo.toml", &text);
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(
+            result["moves"], "Cargo may have moved sample in c.",
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn real_cargo_reports_a_move_beside_a_fork_and_other_keys() {
+    const KEYS: &str = "one = { package = 'sample', version = '1.0' }\nzwei = { package = 'sample', version = '2.0' }\n";
+    let own = "sample = '1.0'\n";
+    let renamed = "other = { package = 'sample', version = '1.0' }\n";
+    let update = "update -p sample@1.0.0 --precise 1.1.0";
+    for (case, b, c, fork, graph, first, locked) in [
+        (
+            "a fork",
+            own,
+            FORK,
+            "1.2.0",
+            false,
+            "",
+            &["1.1.0", "1.2.0"][..],
+        ),
+        (
+            "another key beside a fork",
+            renamed,
+            FORK,
+            "1.1.0",
+            true,
+            update,
+            &["1.1.0", "1.1.0"],
+        ),
+        ("two keys", KEYS, "", "", false, "", &["1.1.0", "2.1.0"]),
+    ] {
+        let mut f = Setup {
+            a: own,
+            b,
+            c,
+            fork,
+            ..Setup::default()
+        }
+        .build();
+        if !graph {
+            f.without_graph();
+        }
+        let msg = member("upgrade", &["a"], "1.1.0");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        assert_eq!(plan["quick"], true, "{case}: {plan}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{case}: {result}");
+        let commands = f.commands();
+        assert!(commands[0].starts_with(first), "{case}: {commands:?}");
+        assert_eq!(f.locked(), locked, "{case}");
+        assert_eq!(
+            result["moves"], "Also moved sample to 1.1.0 in b.",
+            "{case}"
+        );
+    }
+}
