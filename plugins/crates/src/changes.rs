@@ -477,7 +477,8 @@ fn first_step(
     }
     let stays: Vec<_> = stays.into_iter().collect();
     let who = match stays.as_slice() {
-        [] => "a dependency of another crate stays".into(),
+        // An entry that can move does not stand in the way.
+        members if moves || members.is_empty() => "a dependency of another crate stays".into(),
         [member] => format!("{member} stays"),
         members => format!("{} stay", members.join(", ")),
     };

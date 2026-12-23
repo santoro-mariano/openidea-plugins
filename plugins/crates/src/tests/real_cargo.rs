@@ -3000,6 +3000,8 @@ struct Beside {
     setup: Setup,
     msg: Value,
     quick: bool,
+    /// The whole summary, when the row checks it.
+    summary: &'static str,
     /// Who stays on 1.0.0, when the review says that Cargo may refuse.
     stays: &'static str,
     /// The version that moves before anything else.
@@ -3025,6 +3027,7 @@ fn beside(
         },
         msg,
         quick: false,
+        summary: "",
         stays: "",
         first: "",
         locked: &[],
@@ -3054,6 +3057,9 @@ impl Beside {
                 self.stays
             );
             assert!(summary.ends_with(&sentence), "{case}: {summary}");
+        }
+        if !self.summary.is_empty() {
+            assert_eq!(summary, self.summary, "{case}");
         }
         let result = apply(&f.host, &mut f.panel, &plan).unwrap();
         let commands = f.commands();
@@ -3283,23 +3289,49 @@ fn real_cargo_needs_no_first_step_beside_a_fork() {
     back.check(false);
 }
 
+/// The pin is rewritten, and the folder alone keeps the version it had.
+#[test]
+fn real_cargo_reviews_a_pin_beside_a_folder_outside() {
+    let mut row = beside(
+        "a pin",
+        [
+            "",
+            "sample = '=1.0.0'\nouter = { path = '../outer' }\n",
+            "",
+            FORK,
+        ],
+        "1.1.0",
+        member("upgrade", &["a"], "1.1.0"),
+    );
+    row.setup.outer = "1.0";
+    row.stays = "a dependency of another crate stays";
+    row.check(false);
+}
+
 /// Its manifest is not read, so nobody knows what it needs.
 #[test]
 fn real_cargo_reviews_an_update_that_a_folder_outside_may_block() {
     const A: &str = "sample = '1.0'\nouter = { path = '../outer' }\n";
+    // `b` moves, so only the folder can stand in the way.
+    const MOVES: &str = "Also moves sample to 1.1.0 in b. Dependencies of dependencies move to sample 1.1.0 too. Another source also has a version of sample that fits. Cargo may refuse this update while a dependency of another crate stays on 1.0.0.";
     for without_graph in [false, true] {
-        for (outer, locked) in [("1.0", &["1.1.0", "1.1.0"][..]), ("=1.0.0", &[])] {
-            let mut row = beside(
-                outer,
-                ["", A, "", FORK],
-                "1.1.0",
-                member("upgrade", &["a"], "1.1.0"),
-            );
-            row.setup.outer = outer;
-            row.stays = "a dependency of another crate stays";
-            row.first = "1.0.0";
-            row.locked = locked;
-            row.check(without_graph);
+        for b in ["", "sample = '1.0'\n"] {
+            for (outer, locked) in [("1.0", &["1.1.0", "1.1.0"][..]), ("=1.0.0", &[])] {
+                let mut row = beside(
+                    outer,
+                    ["", A, b, FORK],
+                    "1.1.0",
+                    member("upgrade", &["a"], "1.1.0"),
+                );
+                row.setup.outer = outer;
+                if !b.is_empty() && !without_graph {
+                    row.summary = MOVES;
+                }
+                row.stays = "a dependency of another crate stays";
+                row.first = "1.0.0";
+                row.locked = locked;
+                row.check(without_graph);
+            }
         }
     }
 }
