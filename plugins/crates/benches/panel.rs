@@ -122,7 +122,12 @@ fn host(project: &Project) -> MockHost {
         host.add_file(path, text);
     }
     let metadata = project.metadata.clone();
-    let no_graph = project.no_graph;
+    run_cargo(&host, metadata, project.no_graph);
+    host
+}
+
+/// Makes the fake Cargo answer with this graph.
+fn run_cargo(host: &MockHost, metadata: String, no_graph: bool) {
     host.on_process("cargo", move |args, _| match args[0].as_str() {
         "metadata" if no_graph && !args.iter().any(|a| a == "--no-deps") => {
             Err(Error::Failed("offline".into()))
@@ -139,7 +144,6 @@ fn host(project: &Project) -> MockHost {
             stderr: String::new(),
         }),
     });
-    host
 }
 
 /// The reply to one request, of those the panel has sent so far.
@@ -515,6 +519,42 @@ fn apply_and_undo(c: &mut Criterion) {
     });
 }
 
+/// The graph has the new version once the change is done, so every member that
+/// inherits the crate is compared and named.
+fn apply_that_moves_the_members(c: &mut Criterion) {
+    let project = with_new_line();
+    let mut after: Value = serde_json::from_str(&project.metadata).unwrap();
+    for package in after["packages"].as_array_mut().unwrap() {
+        if package["name"] == "shared00" {
+            package["version"] = json!("2.0.0");
+        }
+        for dependency in package["dependencies"].as_array_mut().unwrap() {
+            if dependency["name"] == "shared00" {
+                dependency["req"] = json!("^2");
+            }
+        }
+    }
+    let after = after.to_string();
+    let members: Vec<_> = (0..MEMBERS).map(|i| format!("member{i:02}")).collect();
+    let moves = format!("Also moved shared00 to 2.0.0 in {}.", members.join(", "));
+    c.bench_function("apply that moves the members", |bencher| {
+        bencher.iter_batched(
+            || {
+                let planned = planned(&project, &update());
+                run_cargo(&planned.0, after.clone(), false);
+                planned
+            },
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(applied["error"].is_null(), "{applied}");
+                assert_eq!(applied["moves"], moves, "{applied}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// One `cargo add` for each pin, then the check of the lockfile. The mock cannot
 /// change a file while a command runs, so neither command fails here, and the
 /// lockfile has the result from the start.
@@ -652,6 +692,7 @@ criterion_group!(
     preview_an_inherit_that_cargo_resolves,
     preview_update_all,
     apply_and_undo,
+    apply_that_moves_the_members,
     update_two_pins,
     apply_beside_an_own_source,
     failed_apply,
