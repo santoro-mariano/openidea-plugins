@@ -467,8 +467,9 @@ impl Workspace {
 
     /// Whether a package that is no member depends on this crates.io version. It
     /// reads Cargo.lock, so it knows without a graph. A line that names no single
-    /// package counts. A folder outside the workspace is no member: like one, it
-    /// has no source, but not the name and version of one.
+    /// package counts, so with a damaged Cargo.lock the review can say that these
+    /// packages move when it is not certain. A folder outside the workspace is no
+    /// member: like one, it has no source, but not the name and version of one.
     pub fn dependencies_use(&self, name: &str, version: &semver::Version) -> Outcome<bool> {
         let lock = self.lockfile()?;
         let packages = lock.and_then(|lock| lock.get("package")?.as_array_of_tables());
@@ -485,20 +486,10 @@ impl Workspace {
             .iter()
             .filter(|p| !member(p))
             .flat_map(dependency_lines)
+            .filter(|line| line.split_whitespace().next() == Some(name))
             .filter_map(|line| named_package(line, &known));
         let version = version.to_string();
-        Ok(lines.any(|(named, package)| {
-            named == name && package.is_none_or(|p| p.registry() && p.version == version)
-        }))
-    }
-
-    /// Whether a crate outside the workspace depends on one of these versions.
-    pub fn used_by_dependencies(&self, name: &str, versions: &[semver::Version]) -> bool {
-        self.transitive.iter().any(|d| {
-            d["name"] == name
-                && d["registry"] == true
-                && versions.iter().any(|v| d["version"] == v.to_string())
-        })
+        Ok(lines.any(|(_, package)| package.is_none_or(|p| p.registry() && p.version == version)))
     }
 
     /// The crates.io versions of `name` that crates outside the workspace depend on,

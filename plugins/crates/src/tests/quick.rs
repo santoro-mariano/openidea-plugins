@@ -85,6 +85,11 @@ impl World {
     }
 }
 
+/// The dependency of `a`, in Cargo.lock, and its line for `sample`.
+fn util(line: &str) -> String {
+    format!("[[package]]\nname='util'\nversion='1.0.0'\nsource='{REG}'\ndependencies=['{line}']\n")
+}
+
 fn change(action: &str, members: &[&str], version: &str) -> Value {
     json!({"action":action,"name":"sample","kind":"normal","members":members,"version":version})
 }
@@ -602,6 +607,9 @@ fn a_change_names_the_members_it_moves() {
                 "[[package]]\nname='{name}'\nversion='0.1.0'\ndependencies=['{edge}']\n"
             ));
         }
+        for version in world.deeper {
+            lock.push_str(&util(&format!("sample {version}")));
+        }
         h.add_file(LOCK, &lock);
         let mut p = Panel::default();
         let plan = preview(&h, &mut p, msg).unwrap();
@@ -875,9 +883,10 @@ fn graph(entries: &[Placed], deeper: &[&str], known: bool) -> Value {
 
 /// The preview of giving `c` the crate `sample` 1.1.0 beside a declaration. Cargo
 /// says `before` until a command has run and `after` from then on, or fails when
-/// there is none.
+/// there is none. `deeper` is what else Cargo.lock lists.
 fn installs(
     before: Value,
+    deeper: &str,
     after: impl Fn() -> Option<Value> + 'static,
 ) -> (MockHost, Panel, Value) {
     let h = World {
@@ -888,7 +897,7 @@ fn installs(
     h.add_file("c/Cargo.toml", "[dependencies]\n");
     let sample = |v: &str| format!("[[package]]\nname='sample'\nversion='{v}'\nsource='{REG}'\n");
     let c = "[[package]]\nname='c'\nversion='0.1.0'\ndependencies=['sample 1.1.0']\n";
-    h.add_file(LOCK, &(sample("1.0.0") + &sample("1.1.0") + c));
+    h.add_file(LOCK, &(sample("1.0.0") + &sample("1.1.0") + c + deeper));
     let ran = std::cell::Cell::new(false);
     h.on_process("cargo", move |args, _| {
         let mut stdout = String::new();
@@ -917,8 +926,8 @@ fn installs(
     (h, p, plan)
 }
 /// Applies that change, and returns what the footer says.
-fn moved(before: Value, after: Option<Value>) -> (MockHost, Panel, Value) {
-    let (h, mut p, plan) = installs(before, move || after.clone());
+fn moved(before: Value, deeper: &str, after: Option<Value>) -> (MockHost, Panel, Value) {
+    let (h, mut p, plan) = installs(before, deeper, move || after.clone());
     let reply = apply(&h, &mut p, &plan).unwrap();
     assert!(reply["error"].is_null(), "{reply}");
     assert_eq!(reply["undo"], "", "{reply}");
@@ -1027,7 +1036,11 @@ fn the_footer_says_what_moved() {
             "Also moved sample to 1.1.0 in c (dev-dependencies).",
         ),
     ] {
-        let (h, _, moves) = moved(graph(&before, &[], true), Some(graph(&after, &[], true)));
+        let (h, _, moves) = moved(
+            graph(&before, &[], true),
+            "",
+            Some(graph(&after, &[], true)),
+        );
         assert_eq!(moves, expected, "{case}");
         assert_eq!(loads(&h), 2, "{case}");
     }
@@ -1037,10 +1050,10 @@ fn the_footer_says_what_moved() {
 fn the_footer_needs_no_graph_and_no_answer() {
     let entries = [("b", "sample", None, None, &["1.0.0"][..])];
     let before = || graph(&entries, &[], true);
-    let (_, _, moves) = moved(before(), Some(graph(&entries, &[], false)));
+    let (_, _, moves) = moved(before(), "", Some(graph(&entries, &[], false)));
     assert_eq!(moves, "Cargo may have moved sample in b.");
 
-    let (h, mut p, moves) = moved(before(), None);
+    let (h, mut p, moves) = moved(before(), "", None);
     assert_eq!(moves, "Cargo may have moved sample in other members.");
     let after = read(&h, "c/Cargo.toml");
     assert!(after.contains("sample"), "{after}");
@@ -1049,7 +1062,7 @@ fn the_footer_needs_no_graph_and_no_answer() {
     assert_eq!(read(&h, "c/Cargo.toml"), "[dependencies]\n");
 
     // Nobody else uses the crate.
-    let (h, _, moves) = moved(graph(&[], &[], true), None);
+    let (h, _, moves) = moved(graph(&[], &[], true), "", None);
     assert_eq!(moves, "");
     assert_eq!(loads(&h), 1);
 }
@@ -1058,7 +1071,7 @@ fn the_footer_needs_no_graph_and_no_answer() {
 #[test]
 fn a_failed_change_reports_no_move() {
     let unknown = || graph(&[("b", "sample", None, None, &[])], &[], true);
-    let (h, mut p, plan) = installs(unknown(), || None);
+    let (h, mut p, plan) = installs(unknown(), "", || None);
     process(&h, unknown(), true);
     let reply = apply(&h, &mut p, &plan).unwrap();
     assert!(!reply["error"].is_null(), "{reply}");
@@ -1070,7 +1083,7 @@ fn a_failed_change_reports_no_move() {
 #[test]
 fn undo_is_there_before_the_footer_is_known() {
     let before = graph(&[("b", "sample", None, None, &["1.0.0"])], &[], true);
-    let (h, mut p, plan) = installs(before, || panic!("interrupted"));
+    let (h, mut p, plan) = installs(before, "", || panic!("interrupted"));
     assert!(store::load("/project").is_none());
     let run = std::panic::AssertUnwindSafe(|| apply(&h, &mut p, &plan));
     assert!(std::panic::catch_unwind(run).is_err());
@@ -1097,7 +1110,11 @@ fn the_footer_says_when_dependencies_of_dependencies_moved() {
         (&["2.0.0"], &["2.0.0"], false, ""),
     ] {
         let after = graph(&[], after, known);
-        let (_, _, moves) = moved(graph(&[], before, true), Some(after));
+        let mut deeper = util(&format!("sample {}", before[0]));
+        if before == ["2.0.0"] {
+            deeper += &format!("[[package]]\nname='sample'\nversion='2.0.0'\nsource='{REG}'\n");
+        }
+        let (_, _, moves) = moved(graph(&[], before, true), &deeper, Some(after));
         assert_eq!(moves, expected, "{before:?} {known}");
     }
 
@@ -1111,7 +1128,10 @@ fn the_footer_says_when_dependencies_of_dependencies_moved() {
         }
         says
     };
-    let (_, _, moves) = moved(fork("1.0.0"), Some(fork("1.1.0")));
+    let source = "git+https://example.org/sample";
+    let deeper = format!("[[package]]\nname='sample'\nversion='1.0.0'\nsource='{source}'\n")
+        + &util(&format!("sample 1.0.0 ({source})"));
+    let (_, _, moves) = moved(fork("1.0.0"), &deeper, Some(fork("1.1.0")));
     assert_eq!(moves, "");
 }
 
@@ -1172,6 +1192,7 @@ fn a_dependency_of_another_crate_uses_the_version_its_line_names() {
         ("nothing that is there", &one, "util", "sample 3.0.0", true),
         ("named like a member", &one, "b", "sample", true),
         ("another crate", &one, "util", "other", false),
+        ("a longer name", &one, "util", "sample-extra", false),
     ] {
         for source in [REG, ""] {
             // A folder with a member's name and version cannot be there.

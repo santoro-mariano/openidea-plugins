@@ -3387,6 +3387,59 @@ fn real_cargo_reviews_a_pin_beside_a_folder_outside() {
     row.check(false);
 }
 
+/// Cargo.lock says who depends on the crate, also when there is no graph.
+#[test]
+fn real_cargo_says_that_dependencies_move_without_a_graph() {
+    const OWN: &str = "sample = '1.0'\nouter = { path = '../outer' }\n";
+    const INHERITS: &str = "sample.workspace = true\nouter = { path = '../outer' }\n";
+    let own = "sample = '1.0'\n";
+    let b_moves = "Also moves sample to 1.1.0 in b. ";
+    let b_moved = "Also moved sample to 1.1.0 in b. ";
+    for (a, b, outer, member_moves, member_moved, quick) in [
+        (OWN, own, "1.0", b_moves, b_moved, true),
+        (OWN, "", "1.0", "", "", true),
+        // Two versions are left, and the folder uses the second.
+        (INHERITS, own, ">=1.0, <3", b_moves, b_moved, false),
+    ] {
+        for without_graph in [false, true] {
+            let case = format!("{a}{b}{without_graph}");
+            let mut f = Setup {
+                shared: if a == INHERITS { RANGE } else { "" },
+                a,
+                b,
+                // Only with a fork is there a folder outside the workspace.
+                fork: "1.1.0",
+                outer,
+                ..Setup::default()
+            }
+            .build();
+            if without_graph {
+                f.without_graph();
+            }
+            let two = a == INHERITS;
+            assert_eq!(f.locked().len(), 1 + usize::from(two), "{case}");
+            let msg = member("upgrade", &["a"], "1.1.0");
+            let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+            assert_eq!(plan["quick"], quick, "{case}: {plan}");
+            let summary =
+                format!("{member_moves}Dependencies of dependencies move to sample 1.1.0 too.");
+            assert_eq!(plan["summary"], summary, "{case}");
+            let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+            assert!(result["error"].is_null(), "{case}: {result}");
+            let verb = if without_graph {
+                "may have moved"
+            } else {
+                "moved"
+            };
+            let moves = format!(
+                "{member_moved}Dependencies of dependencies {verb} to another version of sample too."
+            );
+            assert_eq!(result["moves"], moves, "{case}");
+            assert_eq!(f.locked(), ["1.1.0"], "{case}");
+        }
+    }
+}
+
 /// Its manifest is not read, so nobody knows what it needs.
 #[test]
 fn real_cargo_reviews_an_update_that_a_folder_outside_may_block() {
@@ -3403,7 +3456,7 @@ fn real_cargo_reviews_an_update_that_a_folder_outside_may_block() {
                     member("upgrade", &["a"], "1.1.0"),
                 );
                 row.setup.outer = outer;
-                if !b.is_empty() && !without_graph {
+                if !b.is_empty() {
                     row.summary = MOVES;
                 }
                 row.stays = "a dependency of another crate stays";

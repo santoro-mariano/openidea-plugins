@@ -1206,7 +1206,11 @@ impl Plan {
             old.retain(|v| {
                 left.contains(v) || same_line(v, new) && v.cmp_precedence(new) != Ordering::Equal
             });
-            if info.used_by_dependencies(name, &old) {
+            let mut used = false;
+            for v in &old {
+                used |= info.dependencies_use(name, v)?;
+            }
+            if used {
                 rest.push(format!(
                     "Dependencies of dependencies move to {name} {new} too."
                 ));
@@ -1567,7 +1571,8 @@ impl Plan {
         }
         let (name, watched) = (&self.name, &self.watched);
         let deeper = watched.deeper.as_ref();
-        if watched.entries.is_empty() && deeper.is_none_or(BTreeSet::is_empty) {
+        let nobody = deeper.is_none_or(BTreeSet::is_empty) && !watched.said;
+        if watched.entries.is_empty() && nobody {
             return String::new();
         }
         let Ok(info) = Workspace::load(project) else {
