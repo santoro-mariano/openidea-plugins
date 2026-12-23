@@ -126,7 +126,8 @@ the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
 features are declared on those members. Standalone packages have no arrow. A
 member that already has the name from another source, in any section, cannot get
-the crate from crates.io under it.
+the crate from crates.io under it. Neither can a member that uses the name for
+another crate in the section you install to.
 
 Update adjusts the member requirement, preserving `=` and `~` pins. Members with
 their own entry and members that inherit can be updated together when the shared
@@ -149,12 +150,15 @@ crates.io package first. That is not possible while a member you did not select
 stays on the old version and the entry you update has an `=` or `~` pin. The
 review then says that Cargo may refuse. If that member has its own entry in the
 same section, select it too. An inherited or renamed entry, or one in another
-section, cannot be added that way.
+section, cannot be added that way. A dependency of another crate can also need
+the old version. The review says so, and selecting more members does not help
+then.
 
 An entry whose range also allows an incompatible version, such as `>=1` or `*`,
 can end on another version than the one you picked. The review then opens and
 says that Cargo may move it. After the change, the footer names the version that
-each moved member really got.
+each moved member really got, or says that Cargo may have moved it when that is
+not certain.
 
 Updating an inherited dependency within the shared requirement leaves the root
 manifest alone and changes Cargo.lock. A version outside it, from a member view
@@ -172,7 +176,8 @@ members that move. When two or more members inherit it, the review opens first.
 A breaking or older version always opens it. When you update or install a
 version, the selected members get the one you picked, or the change fails. A
 member that inherits an existing requirement gets a version that Cargo picks
-within it.
+within it. When no member inherits it yet and the crate is in use elsewhere, the
+review says that Cargo may move those entries.
 
 A `[patch]` that is only in Cargo's configuration file is not seen until
 Cargo.lock lists it. If a member also names a folder of its own, or another
@@ -185,7 +190,8 @@ version you picked fails, and your files are restored.
 Compatible updates, new installs, feature changes and **Add to workspace** apply
 in one click when nothing in the table below opens the review. The footer then
 says what changed, and names the other members whose version changed. When the
-panel cannot read a version, it says that Cargo may have moved the member.
+panel cannot tell which version an entry has, it says that Cargo may have moved
+the member.
 Versions are compatible when they share a major version (for `0.x`, the minor;
 for `0.0.x`, the patch).
 
