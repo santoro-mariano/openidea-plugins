@@ -535,19 +535,26 @@ fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) 
     .collect()
 }
 
-/// Refuses to add a name that one of the members has from another source, in any
-/// section or target table. Cargo looks at the key of an entry, not at the crate.
+/// Refuses to add a crate whose name one of the members already uses for
+/// something else. Cargo looks at the key of an entry, not at the crate. So the
+/// key needs one source in all sections and target tables, and `cargo add` would
+/// change the entry of another crate that has the key in the section it writes.
 /// An inherited entry carries the source of its declaration.
-fn own_source(info: &Workspace, members: &[String], key: &str) -> Outcome<()> {
-    let mut taken = info.deps.iter().filter(|d| d.key == key && !d.registry);
-    match taken.find(|d| members.contains(&d.member)) {
-        Some(d) => Err(format!(
-            "{} already has {key} from another source in {}. Cargo needs one source for a name.",
+fn own_source(info: &Workspace, members: &[String], name: &str, kind: &str) -> Outcome<()> {
+    let taken = info.deps.iter().filter(|d| d.key == name);
+    let taken: Vec<_> = taken.filter(|d| members.contains(&d.member)).collect();
+    if let Some(d) = taken.iter().find(|d| !d.registry) {
+        return Err(format!(
+            "{} already has {name} from another source in {}. Cargo needs one source for a name.",
             d.member,
             section(&d.kind)?
-        )),
-        None => Ok(()),
+        ));
     }
+    let another = |d: &Dependency| d.name != name && d.kind == kind && d.target.is_none();
+    if taken.into_iter().any(another) {
+        return Err(format!("{name} already exists in [{}]", section(kind)?));
+    }
+    Ok(())
 }
 
 /// Gives the new version to each member's own entry that blocks it on the new
@@ -950,7 +957,7 @@ impl Plan {
             return Err("Select valid workspace members".into());
         }
         if action == "add" {
-            own_source(info, &r.members, name)?;
+            own_source(info, &r.members, name, &r.kind)?;
         }
         let refs: Vec<_> = info.deps.iter().filter(|d| d.name == name).collect();
         review.inheritors = refs

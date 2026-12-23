@@ -2926,6 +2926,74 @@ fn real_cargo_installs_beside_another_name_or_package() {
     }
 }
 
+/// `cargo add` keeps the `package` of an entry and gives it our requirement.
+#[test]
+fn real_cargo_never_changes_the_entry_of_another_crate() {
+    const EARLY: &str = "sample = { package = 'early', version = '1' }\n";
+    const DEV: &str = "[dev-dependencies]\nsample = { package = 'early', version = '1' }\n";
+    const RENAMED: &str = "sample = { package = 'early', version = '1' }\n[dev-dependencies]\nreal = { package = 'sample', version = '1.0' }\n";
+    const BOTH: &str =
+        "sample = { package = 'early', version = '1' }\n[dev-dependencies]\nsample = '1.1'\n";
+    let own = "sample = '1.0'\n";
+    let add = |members: &[&str], version: &str| member("add", members, version);
+    let mut dev = add(&["a"], "1.0.0");
+    dev["kind"] = json!("dev");
+    for (shared, a, b, msg) in [
+        ("", EARLY, own, add(&["a"], "1.1.0")),
+        ("", RENAMED, own, add(&["a"], "1.0.0")),
+        ("", BOTH, "", add(&["a"], "1.1.0")),
+        ("", EARLY, own, add(&["a"], "")),
+        ("", RENAMED, own, add(&["a"], "")),
+        ("", BOTH, "", add(&["a"], "")),
+        ("", EARLY, "", inherit(&["a"], "1.0.0")),
+        (own, EARLY, "", inherit(&["a"], "1.0.0")),
+        ("", DEV, "", dev),
+        ("", EARLY, "", add(&["b", "a"], "1.0.0")),
+    ] {
+        let case = format!("{shared}{a}{b}{msg}");
+        let mut f = Setup {
+            shared,
+            a,
+            b,
+            lock: if a == BOTH { "1.1.0" } else { "1.0.0" },
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        let kind = if a == DEV {
+            "dev-dependencies"
+        } else {
+            "dependencies"
+        };
+        assert_eq!(
+            preview(&f.host, &mut f.panel, msg).expect_err(&case),
+            format!("sample already exists in [{kind}]"),
+            "{case}"
+        );
+        assert_eq!(f.files(), before, "{case}");
+        assert!(f.commands().is_empty(), "{case}");
+    }
+}
+
+/// A target table is a section of its own, so the name is free outside it.
+#[test]
+fn real_cargo_installs_beside_another_crate_for_one_target() {
+    let table =
+        "[target.'cfg(unix)'.dependencies]\nsample = { package = 'early', version = '1' }\n";
+    let mut f = Setup {
+        a: table,
+        ..Setup::default()
+    }
+    .build();
+    let msg = member("add", &["a"], "1.0.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], true, "{plan}");
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.versions_of("a"), ["1.0.0"]);
+    assert!(disk(&f.host, "a/Cargo.toml").contains(table));
+}
+
 /// What an update to 1.1.0 needs when a fork of the crate is there too.
 struct Beside {
     case: &'static str,
