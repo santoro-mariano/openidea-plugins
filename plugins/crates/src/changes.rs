@@ -2321,6 +2321,20 @@ mod tests {
     }
 
     #[test]
+    fn a_crates_io_package_is_no_other_source() {
+        let lock = format!(
+            "[[package]]\nname = 'sample'\nversion = '1.1.0'\nsource = '{REGISTRY}'\n\
+             [[package]]\nname = 'sample'\nversion = '1.2.0'\n\
+             [[package]]\nname = 'other'\nversion = '1.3.0'\n"
+        );
+        let lock = parse(&lock).unwrap();
+        let fits = |requirement| other_source_fits(&lock, "sample", requirement);
+        assert!(!fits("=1.1.0"));
+        assert!(fits("=1.2.0"));
+        assert!(!fits("=1.3.0"));
+    }
+
+    #[test]
     fn a_package_of_an_own_source_is_not_a_patch() {
         const MAIN: &str = "git+https://example.org/sample?branch=main";
         const OTHER: &str = "git+https://example.org/other";

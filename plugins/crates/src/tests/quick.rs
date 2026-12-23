@@ -987,10 +987,22 @@ fn the_footer_says_what_moved() {
             "Also moved sample to 2.1.0 in b.",
         ),
         (
+            "the other of two sections",
+            vec![b(&["1.0.0"]), dev("b", &["2.0.0"])],
+            vec![b(&["1.1.0"]), dev("b", &["2.0.0"])],
+            "Also moved sample to 1.1.0 in b.",
+        ),
+        (
             "one of two targets",
             vec![b(&["1.0.0"]), ("b", "sample", None, unix, &["2.0.0"])],
             vec![b(&["1.0.0"]), ("b", "sample", None, unix, &["2.1.0"])],
             "Also moved sample to 2.1.0 in b.",
+        ),
+        (
+            "the other of two targets",
+            vec![b(&["1.0.0"]), ("b", "sample", None, unix, &["2.0.0"])],
+            vec![b(&["1.1.0"]), ("b", "sample", None, unix, &["2.0.0"])],
+            "Also moved sample to 1.1.0 in b.",
         ),
         (
             "another section and another key",
