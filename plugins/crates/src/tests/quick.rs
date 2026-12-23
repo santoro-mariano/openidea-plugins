@@ -297,6 +297,15 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
             false,
         ),
         (
+            "features of two, one comma",
+            World {
+                b: Some((">=1, <2", &["1.1.0"])),
+                ..direct
+            },
+            change("add", &["a", "b"], ""),
+            false,
+        ),
+        (
             "add without version",
             direct,
             change("add", &["b"], ""),
