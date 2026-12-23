@@ -2566,6 +2566,27 @@ fn real_cargo_reviews_a_change_beside_an_open_range() {
     }
 }
 
+/// `b` lists a crates.io version and the folder's, and either fits its entry.
+#[test]
+fn real_cargo_reviews_a_change_beside_an_entry_with_a_fork() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n",
+        b: "sample = '1.0'\nmine = { package = 'sample', path = '../mine' }\n",
+        fork: "1.2.0",
+        ..Setup::default()
+    }
+    .build();
+    assert_eq!(f.locked(), ["1.0.0", "1.2.0"]);
+    let msg = member("upgrade", &["a"], "1.1.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    let summary = plan["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Cargo may also move sample in b."),
+        "{plan}"
+    );
+}
+
 #[test]
 fn real_cargo_moves_entries_on_one_line_at_once() {
     for (b, c, fork) in [
