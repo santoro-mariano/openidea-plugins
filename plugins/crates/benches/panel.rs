@@ -363,6 +363,48 @@ fn preview_beside_a_patch(c: &mut Criterion) {
     });
 }
 
+/// A member gets a crate that the others have and that a fork in a folder fits
+/// too, so the crates.io package moves first. Cargo.lock lists many packages, and
+/// each one's dependencies are read to find who else is on the old version.
+fn preview_beside_a_fork_that_fits(c: &mut Criterion) {
+    let mut project = project();
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00.workspace = true\n", "");
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    for list in ["/packages/0/dependencies", "/resolve/nodes/0/deps"] {
+        let list = metadata.pointer_mut(list).unwrap();
+        list.as_array_mut().unwrap().remove(0);
+    }
+    project.metadata = metadata.to_string();
+    let (_, lock) = project.files.last_mut().unwrap();
+    *lock = lock
+        .replacen("[\"shared00\", ", "[", 1)
+        .replace("[\"shared00\",", "[\"shared00 1.0.0\",");
+    lock.push_str("[[package]]\nname = \"shared00\"\nversion = \"1.1.0\"\n\n");
+    for i in 0..500 {
+        lock.push_str(&format!(
+            "[[package]]\nname = \"deep{i:03}\"\nversion = \"1.0.0\"\nsource = \"{REGISTRY}\"\n\
+             dependencies = [\"shared00 1.1.0\", \"shared01\", \"shared02\"]\n\n"
+        ));
+    }
+    let message = json!({"op":"preview","action":"add","name":"shared00",
+        "version":"1.1.0","members":["member00"],"kind":"normal"});
+    c.bench_function("preview beside a fork that fits", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                let commands = reply["preview"].as_str().unwrap();
+                let first = commands.find("--precise 1.1.0");
+                let tree = commands.find("cargo tree");
+                assert!(first.is_some() && first < tree, "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Every crate of the workspace, each looked up in Cargo.lock to name it.
 fn preview_update_all(c: &mut Criterion) {
     let project = project();
@@ -467,6 +509,54 @@ fn update_two_pins(c: &mut Criterion) {
     });
 }
 
+/// The member has the crate from crates.io and from a repository, and a patch
+/// supplies the first one. Both packages fit, so their sources are compared.
+fn apply_beside_an_own_source(c: &mut Criterion) {
+    let own = "git+https://example.com/own";
+    let patch = "git+https://example.com/patch";
+    let mut project = project();
+    let (_, root) = &mut project.files[0];
+    root.push_str("\n[patch.crates-io]\nshared00 = { git = \"https://example.com/patch\" }\n");
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"1\"");
+    manifest.push_str(
+        "\n[dev-dependencies]\nmine = { package = \"shared00\", git = \"https://example.com/own\" }\n",
+    );
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    let dependencies = &mut metadata["packages"][0]["dependencies"];
+    dependencies.as_array_mut().unwrap().push(
+        json!({"name":"shared00","rename":"mine","source":own,"req":"*","kind":"dev","features":[],
+            "optional":false,"uses_default_features":true}),
+    );
+    project.metadata = metadata.to_string();
+    let (_, lock) = project.files.last_mut().unwrap();
+    *lock = lock
+        .replacen(
+            "[\"shared00\",",
+            "[\"shared00 1.1.0\", \"shared00 1.2.0\",",
+            1,
+        )
+        .replace("[\"shared00\",", "[\"shared00 1.0.0\",");
+    for (version, source) in [("1.1.0", patch), ("1.2.0", own)] {
+        lock.push_str(&format!(
+            "[[package]]\nname = \"shared00\"\nversion = \"{version}\"\nsource = \"{source}#0a1b2c3d\"\n\n"
+        ));
+    }
+    let message = json!({"op":"preview","action":"upgrade","name":"shared00","version":"1.1.0",
+        "members":["member00"],"kind":"normal"});
+    c.bench_function("apply beside an own source", |bencher| {
+        bencher.iter_batched(
+            || planned(&project, &message),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(applied["error"].is_null(), "{applied}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Nothing resolves the new line, so the apply fails and restores the manifest.
 fn failed_apply(c: &mut Criterion) {
     let project = project();
@@ -498,9 +588,11 @@ criterion_group!(
     preview_workspace_update_with_another_pin,
     preview_own_and_inherited,
     preview_beside_a_patch,
+    preview_beside_a_fork_that_fits,
     preview_update_all,
     apply_and_undo,
     update_two_pins,
+    apply_beside_an_own_source,
     failed_apply
 );
 criterion_main!(benches);
