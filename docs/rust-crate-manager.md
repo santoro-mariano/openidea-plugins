@@ -124,7 +124,9 @@ declarations differ. Select a member to see its version and source.
 Open the arrow beside Install and choose **Inherit from workspace** to share
 the version. This reuses an existing workspace requirement or adds the selected
 version to the root manifest. Only the selected members opt in. Additional
-features are declared on those members. Standalone packages have no arrow.
+features are declared on those members. Standalone packages have no arrow. A
+member that already has the name from another source, in any section, cannot get
+the crate from crates.io under it.
 
 Update adjusts the member requirement, preserving `=` and `~` pins. Members with
 their own entry and members that inherit can be updated together when the shared
@@ -141,9 +143,18 @@ names it:
   change that entry in the file the review names.
 - An install changes no other entry. It only names the ones that block it.
 
+A fork of the crate can also be in the workspace, from a folder, Git or another
+registry. When its version fits the new requirement too, the panel moves the
+crates.io package first. That is not possible while a member you did not select
+stays on the old version and the entry you update has an `=` or `~` pin. The
+review then says that Cargo may refuse. If that member has its own entry in the
+same section, select it too. An inherited or renamed entry, or one in another
+section, cannot be added that way.
+
 An entry whose range also allows an incompatible version, such as `>=1` or `*`,
 can end on another version than the one you picked. The review then opens and
-says that Cargo may move it.
+says that Cargo may move it. After the change, the footer names the version that
+each moved member really got.
 
 Updating an inherited dependency within the shared requirement leaves the root
 manifest alone and changes Cargo.lock. A version outside it, from a member view
@@ -164,16 +175,17 @@ member that inherits an existing requirement gets a version that Cargo picks
 within it.
 
 A `[patch]` that is only in Cargo's configuration file is not seen until
-Cargo.lock lists it. If a member also names a folder of its own for a patched
-crate, the panel cannot always tell which one Cargo uses. In both cases a change
-that does not reach the version you picked fails, and your files are restored.
+Cargo.lock lists it. If a member also names a folder of its own, or another
+branch of the repository the patch uses, for a patched crate, the panel cannot
+always tell which one Cargo uses. In both cases a change that does not reach the
+version you picked fails, and your files are restored.
 
 ## Review Cargo changes
 
 Compatible updates, new installs, feature changes and **Add to workspace** apply
 in one click when nothing in the table below opens the review. The footer then
-says what changed, and names other members that moved with it. After a review it
-can also say that Cargo may have moved a member, when that is not certain.
+says what changed, and names the other members whose version changed. When the
+panel cannot read a version, it says that Cargo may have moved the member.
 Versions are compatible when they share a major version (for `0.x`, the minor;
 for `0.0.x`, the patch).
 
@@ -189,8 +201,9 @@ OpenIDEA opens **Review Cargo changes** over the editor first in these cases.
 | Install in a member without the crate | It would move another compatible version in Cargo.lock |
 | Shared `=` or `~` requirement | The version is outside it, and two or more members inherit it |
 | Patched crate | You install, inherit or update it, and `[patch]` in the root Cargo.toml names it or Cargo.lock lists the patch as unused. **Add to workspace** and **Apply features** still apply at once |
+| Crate with a fork | The fork's version fits the new requirement, and a pin or a dependency of another crate can keep the old version in place |
 | Entry you did not select | It blocks the new version, its range also allows an incompatible one, it does not use a crates.io package, or its installed version is not known |
-| Requirement | The entry you change has a list, a wildcard or a `<` or `>` range |
+| Requirement | The entry you change has a list, a wildcard or a `<` or `>` range, or you inherit a requirement that allows several incompatible versions, such as `0` |
 | Setting a version | There is no Cargo.lock, or no single installed version from crates.io to replace |
 | Any change | A [release cooldown](#release-cooldown) is set |
 

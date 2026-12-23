@@ -228,10 +228,11 @@ impl Use {
     /// does not say which folder a package comes from, so with a folder, or a
     /// source that has no package there, only crates.io packages count.
     ///
-    /// So a member's own folder beside a patch fails when both fit. A member with
-    /// two crates.io entries of the crate and a source of its own, where a patch
-    /// replaces one of the two, can be judged by the version of the other. Two
-    /// patches of one crate are not told apart.
+    /// So a member's own folder beside a patch fails when both fit, and so does
+    /// another branch of the repository the patch uses. A member with two crates.io
+    /// entries of the crate and a source of its own, where a patch replaces one of
+    /// the two, can be judged by the version of the other. Two patches of one crate
+    /// are not told apart.
     fn found(&self, name: &str, lock: &LockedVersions) -> Vec<semver::Version> {
         let key = (self.member.clone(), self.package.clone(), name.to_owned());
         let packages: Vec<_> = lock.get(&key).into_iter().flatten().collect();
