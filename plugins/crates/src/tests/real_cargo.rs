@@ -335,6 +335,12 @@ impl Fixture {
             Ok(real(&dir, args))
         });
     }
+    /// Gives the dependency graph again.
+    fn with_graph(&self) {
+        let dir = self.disk.dir.clone();
+        self.host
+            .on_process("cargo", move |args, _| Ok(real(&dir, args)));
+    }
     /// Runs Cargo in the project, as from a terminal.
     fn cargo(&self, args: &[&str]) {
         let args = words(args);
@@ -1641,8 +1647,9 @@ fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
             },
             "sample in b (dev-dependencies) requires ^2, but its installed version is not known. Cargo may change it too.",
             &["1.1.0", "2.1.0"],
-            // Cargo.lock still had the version from before the edit.
-            "Also moved sample to 2.1.0 in b.",
+            // Cargo.lock still had the version from before the edit, which the
+            // entry does not admit. So its own old version is not known.
+            "Cargo may have moved sample in b.",
         ),
         (
             "not in the lockfile yet",
@@ -3618,4 +3625,72 @@ fn real_cargo_says_what_moved_without_a_graph() {
         assert!(result["error"].is_null(), "{early}: {result}");
         assert_eq!(result["moves"], "Also moved sample to 1.1.0 in b.");
     }
+}
+
+/// A patch supplies the entry in `[dependencies]`, so it stays. Its list can be
+/// the one of the build entry, which moves.
+#[test]
+fn real_cargo_names_no_version_that_the_entry_excludes() {
+    let may = "Cargo may have moved sample in b (dependencies).";
+    for (b, graph_before, graph_after) in [
+        (
+            "sample = { version = '~1.1', optional = true }\n[build-dependencies]\nsample = '2'\n",
+            true,
+            true,
+        ),
+        (
+            "sample = '~1.1'\n[build-dependencies]\nsample = '2'\n",
+            true,
+            false,
+        ),
+        (
+            "sample = '~1.1'\n[build-dependencies]\nsample = '2'\n",
+            false,
+            true,
+        ),
+    ] {
+        let case = format!("{b}{graph_before} {graph_after}");
+        let mut f = Setup {
+            b,
+            ..Setup::default()
+        }
+        .build();
+        f.patch("1.1.0");
+        f.cargo(&["update", "-p", "sample@2.1.0", "--precise", "2.0.0"]);
+        if !graph_before {
+            f.without_graph();
+        }
+        let mut msg = member("upgrade", &["b"], "2.1.0");
+        msg["kind"] = json!("build");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        if graph_after {
+            f.with_graph();
+        } else {
+            f.without_graph();
+        }
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(result["moves"], may, "{case}");
+        assert_eq!(f.versions_of("b"), ["1.1.0", "2.1.0"], "{case}");
+    }
+}
+
+/// The graph gives both entries both versions, and Cargo.lock then one each.
+#[test]
+fn real_cargo_names_the_version_of_one_key_of_two() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n",
+        b: "one = { package = 'sample', version = '1.0' }\nzwei = { package = 'sample', version = '2.0' }\n",
+        ..Setup::default()
+    }
+    .build();
+    let msg = member("upgrade", &["a"], "1.1.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    f.without_graph();
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(
+        result["moves"],
+        "Also moved sample to 1.1.0 in b. Cargo may have moved sample in b."
+    );
 }

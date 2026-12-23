@@ -42,11 +42,17 @@ fn place(d: &Dependency) -> Place {
     let (member, kind) = (d.member.clone(), d.kind.clone());
     (member, kind, d.target.clone(), d.key.clone())
 }
+/// An entry as it was before a change.
+struct Before {
+    /// What to call it.
+    label: String,
+    requirement: String,
+    versions: String,
+}
 /// The versions from before a change, to say afterwards what moved.
 #[derive(Default)]
 struct Watched {
-    /// What to call each entry, and its versions.
-    entries: BTreeMap<Place, (String, String)>,
+    entries: BTreeMap<Place, Before>,
     /// The versions dependencies of dependencies use, when the graph is known.
     deeper: Option<BTreeSet<String>>,
     /// The review said that those move.
@@ -1246,8 +1252,12 @@ impl Plan {
         let workspace = change.entries().iter().any(|e| e.member.is_none());
         for d in &info.deps {
             if d.name == *name && d.registry && (workspace || !change.selects(d)) {
-                let entry = (label(d)?, d.version.clone());
-                self.watched.entries.insert(place(d), entry);
+                let before = Before {
+                    label: label(d)?,
+                    requirement: d.req.clone(),
+                    versions: d.version.clone(),
+                };
+                self.watched.entries.insert(place(d), before);
             }
         }
         self.watched.deeper = info.dependencies_versions(name);
@@ -1558,6 +1568,8 @@ impl Plan {
     /// them is not seen. Without the graph an equal list does not prove that the
     /// entry stayed, and nothing is said. A change of source at the same version
     /// is not named. With two patches of one crate the review can miss a member.
+    /// An entry that a patch supplies, and that is off or has no graph, can still
+    /// be named with another entry's version when its requirement admits that one.
     fn moved_entries(&self, project: &host::Project) -> String {
         match &self.change {
             Some(
@@ -1578,21 +1590,26 @@ impl Plan {
         let Ok(info) = Workspace::load(project) else {
             return format!("Cargo may have moved {name} in other members.");
         };
-        let now: BTreeMap<_, _> = info.deps.iter().map(|d| (place(d), &d.version)).collect();
+        let now: BTreeMap<_, _> = info.deps.iter().map(|d| (place(d), d)).collect();
         let mut moved: BTreeMap<semver::Version, BTreeSet<&str>> = BTreeMap::new();
         let mut may_move = BTreeSet::new();
-        for (place, (label, before)) in &watched.entries {
-            let after = now.get(place).map_or("", |version| version.as_str());
-            if after == before && !after.is_empty() {
+        for (place, before) in &watched.entries {
+            let after = now.get(place);
+            let versions = after.map_or("", |d| d.version.as_str());
+            if versions == before.versions && !versions.is_empty() {
                 continue;
             }
+            // The lists can hold versions of the member's other entries, so each
+            // side needs one that this entry admits.
+            let known = !admitted(&before.requirement, &before.versions).is_empty()
+                && before.versions.split(", ").all(|v| v != versions);
             // Several versions do not parse as one.
-            match semver::Version::parse(after) {
-                Ok(new) if !before.is_empty() && before.split(", ").all(|v| v != after) => {
-                    moved.entry(new).or_default().insert(label);
+            match (after, semver::Version::parse(versions)) {
+                (Some(d), Ok(new)) if known && admits(&d.req, &new) => {
+                    moved.entry(new).or_default().insert(&before.label);
                 }
                 _ => {
-                    may_move.insert(label.as_str());
+                    may_move.insert(before.label.as_str());
                 }
             }
         }
