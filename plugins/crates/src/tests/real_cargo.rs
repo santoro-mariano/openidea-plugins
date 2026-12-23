@@ -80,6 +80,8 @@ struct Setup {
     fork: &'static str,
     /// What that package is called.
     fork_name: &'static str,
+    /// The `sample` that a folder outside the workspace needs, when not empty.
+    outer: &'static str,
     lock: &'static str,
     /// One package `a` at the root, without `[workspace]`.
     single: bool,
@@ -95,6 +97,7 @@ impl Default for Setup {
             c: "",
             fork: "",
             fork_name: "sample",
+            outer: "",
             lock: "1.0.0",
             single: false,
             mock_lock: true,
@@ -191,8 +194,15 @@ impl Setup {
             let third = if self.c.is_empty() { "" } else { ", 'c'" };
             let mut exclude = "";
             if !self.fork.is_empty() {
-                exclude = "exclude = ['mine']\n";
+                exclude = "exclude = ['mine', 'outer']\n";
                 write_package(&dir.join("mine"), self.fork_name, self.fork);
+            }
+            if !self.outer.is_empty() {
+                let outer = dir.join("outer");
+                write_package(&outer, "outer", "0.1.0");
+                let path = outer.join(ROOT);
+                let needs = format!("[dependencies]\nsample = '{}'\n", self.outer);
+                fs::write(&path, fs::read_to_string(&path).unwrap() + &needs).unwrap();
             }
             files.push((
                 ROOT,
@@ -422,6 +432,14 @@ impl Fixture {
     /// The versions of `sample` in the lockfile.
     fn locked(&self) -> Vec<String> {
         self.versions("sample")
+    }
+    /// The commands that change files, in their order.
+    fn commands(&self) -> Vec<String> {
+        let runs = self.host.process_runs();
+        let runs = runs
+            .iter()
+            .filter(|run| run.args[0] != "metadata" && changes_files(&run.args));
+        runs.map(|run| run.args.join(" ")).collect()
     }
     /// The versions of `sample` that Cargo.lock lists for a member.
     fn versions_of(&self, member: &str) -> Vec<String> {
@@ -2879,4 +2897,343 @@ fn real_cargo_installs_beside_another_name_or_package() {
         );
         assert!(f.versions_of("a").contains(&"1.0.0".into()), "{a}");
     }
+}
+
+/// What an update to 1.1.0 needs when a fork of the crate is there too.
+struct Beside {
+    case: &'static str,
+    setup: Setup,
+    msg: Value,
+    quick: bool,
+    /// Who stays on 1.0.0, when the review says that Cargo may refuse.
+    stays: &'static str,
+    /// The version that moves before anything else.
+    first: &'static str,
+    /// The versions of `sample` afterwards. Empty when Cargo refuses.
+    locked: &'static [&'static str],
+}
+fn beside(
+    case: &'static str,
+    [shared, a, b, c]: [&'static str; 4],
+    fork: &'static str,
+    msg: Value,
+) -> Beside {
+    Beside {
+        case,
+        setup: Setup {
+            shared,
+            a,
+            b,
+            c,
+            fork,
+            ..Setup::default()
+        },
+        msg,
+        quick: false,
+        stays: "",
+        first: "",
+        locked: &[],
+    }
+}
+impl Beside {
+    fn check(self, without_graph: bool) {
+        let case = format!("{}, without the graph: {without_graph}", self.case);
+        let what = if self.msg["action"] == "add" {
+            "install"
+        } else {
+            "update"
+        };
+        let mut f = self.setup.build();
+        if without_graph {
+            f.without_graph();
+        }
+        let before = f.files();
+        let plan = preview(&f.host, &mut f.panel, self.msg).expect(&case);
+        assert_eq!(plan["quick"], self.quick, "{case}: {plan}");
+        let summary = plan["summary"].as_str().unwrap();
+        if self.stays.is_empty() {
+            assert!(!summary.contains("may refuse"), "{case}: {summary}");
+        } else {
+            let sentence = format!(
+                "Another source also has a version of sample that fits. Cargo may refuse this {what} while {} on 1.0.0.",
+                self.stays
+            );
+            assert!(summary.ends_with(&sentence), "{case}: {summary}");
+        }
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        let commands = f.commands();
+        let first = format!("update -p sample@{} --precise", self.first);
+        let moved_first = commands[0].starts_with("update ");
+        assert_eq!(moved_first, !self.first.is_empty(), "{case}: {commands:?}");
+        assert!(
+            !moved_first || commands[0].starts_with(&first),
+            "{commands:?}"
+        );
+        if self.locked.is_empty() {
+            error(&result);
+            assert_eq!(f.files(), before, "{case}");
+            return;
+        }
+        assert!(result["error"].is_null(), "{case}: {result} {commands:?}");
+        assert_eq!(f.locked(), self.locked, "{case}");
+        call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
+        assert_eq!(f.files(), before, "{case}");
+    }
+}
+
+/// The first `cargo add` fits the fork alone, so Cargo looks no further, and
+/// another member keeps the crates.io package where it is.
+#[test]
+fn real_cargo_moves_the_crate_first_beside_a_fork_that_fits() {
+    let own = "sample = '1.0'\n";
+    let upgrade = |members: &[&str]| member("upgrade", members, "1.1.0");
+    for fork in ["1.1.0", "1.2.0"] {
+        Beside {
+            quick: true,
+            first: "1.0.0",
+            locked: if fork == "1.1.0" {
+                &["1.1.0", "1.1.0"]
+            } else {
+                &["1.1.0", "1.2.0"]
+            },
+            ..beside("two members", ["", own, own, FORK], fork, upgrade(&["a"]))
+        }
+        .check(false);
+    }
+    Beside {
+        first: "1.0.0",
+        locked: &["1.1.0", "1.2.0"],
+        ..beside(
+            "from another line, back",
+            ["", "sample = '2.0'\n", own, FORK],
+            "1.2.0",
+            upgrade(&["a"]),
+        )
+    }
+    .check(false);
+}
+
+#[test]
+fn real_cargo_installs_beside_a_fork_that_fits() {
+    let own = "sample = '1.0'\n";
+    let install = |members: &[&str]| member("add", members, "1.1.0");
+    let inherit = json!({"action":"add","destination":"workspace","name":"sample","members":["b"],"kind":"normal","version":"1.1.0"});
+    for (case, entries, msg) in [
+        ("direct", ["", own, "", FORK], install(&["b"])),
+        (
+            "beside a declaration",
+            [own, own, "", FORK],
+            install(&["b"]),
+        ),
+        ("adds the declaration", ["", own, "", FORK], inherit),
+        (
+            "also where it is",
+            ["", own, "", FORK],
+            install(&["a", "b"]),
+        ),
+    ] {
+        Beside {
+            first: "1.0.0",
+            locked: &["1.1.0", "1.1.0"],
+            ..beside(case, entries, "1.1.0", msg)
+        }
+        .check(false);
+    }
+}
+
+/// The pin does not admit the new version, so nothing can move first.
+#[test]
+fn real_cargo_may_refuse_an_install_beside_a_pin_and_a_fork() {
+    for members in [&["b"][..], &["b", "a"]] {
+        Beside {
+            stays: "a stays",
+            ..beside(
+                "a pin",
+                ["", PIN, "", FORK],
+                "1.1.0",
+                member("add", members, "1.1.0"),
+            )
+        }
+        .check(false);
+    }
+}
+
+#[test]
+fn real_cargo_updates_the_workspace_beside_a_fork_that_fits() {
+    let own = "sample = '1.0'\n";
+    Beside {
+        quick: true,
+        first: "1.0.0",
+        locked: &["1.1.0", "1.1.0"],
+        ..beside(
+            "a shared pin",
+            [PIN, INHERIT, own, FORK],
+            "1.1.0",
+            shared("1.1.0"),
+        )
+    }
+    .check(false);
+    Beside {
+        stays: "a stays",
+        ..beside(
+            "a pin taken along",
+            [own, INHERIT, PIN, FORK],
+            "1.1.0",
+            shared("1.1.0"),
+        )
+    }
+    .check(false);
+}
+
+#[test]
+fn real_cargo_may_refuse_beside_a_fork_that_fits() {
+    let own = "sample = '1.0'\n";
+    const ALSO: &str =
+        "sample = '1.0'\n[dev-dependencies]\nmine = { package = 'sample', path = '../mine' }\n";
+    let upgrade = |members: &[&str]| member("upgrade", members, "1.1.0");
+    Beside {
+        stays: "c stays",
+        ..beside(
+            "another range",
+            ["", PIN, own, ALSO],
+            "1.1.0",
+            upgrade(&["a", "b"]),
+        )
+    }
+    .check(false);
+    Beside {
+        stays: "b stays",
+        ..beside("a pin", ["", PIN, own, FORK], "1.1.0", upgrade(&["a"]))
+    }
+    .check(false);
+    Beside {
+        quick: true,
+        locked: &["1.1.0", "1.1.0"],
+        ..beside(
+            "both selected",
+            ["", PIN, own, FORK],
+            "1.1.0",
+            upgrade(&["a", "b"]),
+        )
+    }
+    .check(false);
+}
+
+/// Nothing holds the crates.io package, or the fork does not fit.
+#[test]
+fn real_cargo_needs_no_first_step_beside_a_fork() {
+    let own = "sample = '1.0'\n";
+    const ALSO: &str =
+        "sample = '1.0'\n[dev-dependencies]\nmine = { package = 'sample', path = '../mine' }\n";
+    const TILDE: &str = "sample = '~1.0.0'\n";
+    let upgrade = |members: &[&str]| member("upgrade", members, "1.1.0");
+    for (case, entries, fork, msg) in [
+        (
+            "only one requirement fits it",
+            ["", PIN, own, ALSO],
+            "1.2.0",
+            upgrade(&["a", "b"]),
+        ),
+        (
+            "the same with a tilde",
+            ["", TILDE, own, ALSO],
+            "1.2.0",
+            upgrade(&["a", "b"]),
+        ),
+        (
+            "both pins selected",
+            ["", PIN, PIN, FORK],
+            "1.1.0",
+            upgrade(&["a", "b"]),
+        ),
+        (
+            "a pin the fork does not fit",
+            ["", PIN, own, FORK],
+            "1.2.0",
+            upgrade(&["a"]),
+        ),
+        (
+            "the only user",
+            ["", PIN, "", FORK],
+            "1.1.0",
+            upgrade(&["a"]),
+        ),
+        (
+            "the only user, no graph",
+            ["", PIN, "", FORK],
+            "1.1.0",
+            upgrade(&["a"]),
+        ),
+    ] {
+        Beside {
+            quick: true,
+            locked: if fork == "1.1.0" {
+                &["1.1.0", "1.1.0"]
+            } else {
+                &["1.1.0", "1.2.0"]
+            },
+            ..beside(case, entries, fork, msg)
+        }
+        .check(case.ends_with("no graph"));
+    }
+    // The new requirement admits the version that is there.
+    let mut back = beside(
+        "back",
+        ["", own, own, FORK],
+        "1.2.0",
+        member("upgrade", &["a"], "1.0.0"),
+    );
+    back.setup.lock = "1.1.0";
+    back.locked = &["1.0.0", "1.2.0"];
+    back.check(false);
+}
+
+/// Its manifest is not read, so nobody knows what it needs.
+#[test]
+fn real_cargo_reviews_an_update_that_a_folder_outside_may_block() {
+    const A: &str = "sample = '1.0'\nouter = { path = '../outer' }\n";
+    for without_graph in [false, true] {
+        for (outer, locked) in [("1.0", &["1.1.0", "1.1.0"][..]), ("=1.0.0", &[])] {
+            let mut row = beside(
+                outer,
+                ["", A, "", FORK],
+                "1.1.0",
+                member("upgrade", &["a"], "1.1.0"),
+            );
+            row.setup.outer = outer;
+            row.stays = "a dependency of another crate stays";
+            row.first = "1.0.0";
+            row.locked = locked;
+            row.check(without_graph);
+        }
+    }
+}
+
+#[test]
+fn real_cargo_moves_the_crate_first_beside_a_git_fork_that_fits() {
+    let own = "sample = '1.0'\n";
+    let mut f = Setup {
+        a: own,
+        b: own,
+        ..Setup::default()
+    }
+    .build();
+    let url = repository(&f.disk.dir, &[("main", "1.1.0")]);
+    f.append(
+        "b/Cargo.toml",
+        &format!("[dev-dependencies]\nmine = {{ package = 'sample', git = '{url}' }}\n"),
+    );
+    f.fetch();
+    let spec = f.locked().iter().any(|v| v == "1.2.0");
+    assert!(spec, "{:?}", f.locked());
+    f.cargo(&["update", "-p", "sample@1.2.0", "--precise", "1.0.0"]);
+    let before = f.files();
+    let msg = member("upgrade", &["a"], "1.1.0");
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], true, "{plan}");
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.locked(), ["1.1.0", "1.1.0"]);
+    call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
+    assert_eq!(f.files(), before);
 }

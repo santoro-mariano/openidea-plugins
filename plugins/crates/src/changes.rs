@@ -4,8 +4,8 @@ use std::cmp::Ordering;
 use toml_edit::{DocumentMut, InlineTable, Item};
 use workspace::{
     Declaration, Dependency, LOCK, Locked, LockedVersions, REGISTRY, ROOT, admits, admitted,
-    disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, parse, patched,
-    same_line, section,
+    disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, other_source_fits,
+    parse, patched, same_line, section,
 };
 
 type Files = BTreeMap<String, String>;
@@ -28,6 +28,8 @@ pub struct Plan {
     name: String,
     /// What the change does to that crate. Without it the review opens.
     change: Option<Change>,
+    /// What a fork that fits the new requirement means for the change.
+    held_up: Option<HeldUp>,
     /// The change may apply without the review dialog, unless a cooldown is set.
     quick: bool,
     /// The sentence that names who else the change moves.
@@ -363,6 +365,91 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
     Ok(others)
 }
 
+/// A change that Cargo refuses as it is: a fork fits the new requirement, so
+/// Cargo does not unlock the crates.io package that something else holds.
+struct HeldUp {
+    /// The crates.io version that is in the way.
+    from: semver::Version,
+    /// Every entry on it admits the new one, so `cargo update` can move it first.
+    moves: bool,
+    /// Who stays on it, when Cargo may refuse all the same.
+    stays: Option<String>,
+}
+
+/// Decides whether the crates.io package has to move before anything else. That
+/// is so when each new requirement fits a package that is there, a fork or the
+/// old version, one of them does not fit the old version, and something that the
+/// change does not rewrite stays on it. What a dependency of another crate needs
+/// is not known, so Cargo may refuse then. The pins that the change takes along
+/// have to be among `others` already.
+fn first_step(
+    info: &Workspace,
+    name: &str,
+    change: &Change,
+    others: &Others,
+) -> Outcome<Option<HeldUp>> {
+    let Change::Installs {
+        version,
+        entries,
+        gains,
+    } = change
+    else {
+        return Ok(None);
+    };
+    let (Some(new), Some(lock)) = (change.target(), info.lockfile()?) else {
+        return Ok(None);
+    };
+    let Some(old) = locked(lock, name).into_iter().find(|v| same_line(v, &new)) else {
+        return Ok(None);
+    };
+    let updated = |d: &Dependency| {
+        others.iter().find_map(|(other, fate)| match fate {
+            Fate::Updates(requirement) if std::ptr::eq(*other, d) => Some(requirement),
+            _ => None,
+        })
+    };
+    let mut written: Vec<_> = entries.iter().filter_map(|e| e.rewritten.clone()).collect();
+    written.extend(others.iter().filter_map(|(d, _)| updated(d).cloned()));
+    written.extend((!gains.is_empty()).then(|| format!("={version}")));
+    let fits = |r: &String| admits(r, &old) || other_source_fits(lock, name, r);
+    if old.cmp_precedence(&new).is_eq()
+        || !written.iter().all(fits)
+        || written.iter().all(|r| admits(r, &old))
+    {
+        return Ok(None);
+    }
+    let mut moves = true;
+    let mut stays = BTreeSet::new();
+    for d in &info.deps {
+        if d.name != name || !d.registry || !admitted(&d.req, &d.version).contains(&old) {
+            continue;
+        }
+        let selected = entries.iter().find(|e| e.holds(d));
+        let rewritten = selected.and_then(|e| e.rewritten.as_ref());
+        // The root manifest is written before the first command, an own entry later.
+        moves &= admits(rewritten.filter(|_| d.shared).unwrap_or(&d.req), &new);
+        // A member that gets the crate finds every entry as it is now.
+        if !gains.is_empty() || rewritten.or(updated(d)).is_none() {
+            stays.insert(d.member.as_str());
+        }
+    }
+    let dependencies = info.dependencies_use(name, &old)?;
+    if stays.is_empty() && !dependencies {
+        return Ok(None);
+    }
+    let stays: Vec<_> = stays.into_iter().collect();
+    let who = match stays.as_slice() {
+        [] => "a dependency of another crate stays".into(),
+        [member] => format!("{member} stays"),
+        members => format!("{} stay", members.join(", ")),
+    };
+    Ok(Some(HeldUp {
+        from: old,
+        moves,
+        stays: (!moves || dependencies).then_some(who),
+    }))
+}
+
 /// Every crates.io entry of the crate as the change leaves it, when the change
 /// promises a version.
 fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) -> Vec<Use> {
@@ -536,9 +623,12 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
                 .push(words(&["tree", "--workspace", "--depth", "0"]));
         }
     }
-    for cmd in &plan.commands {
+    // The review says already that Cargo may refuse this one.
+    let unsure = plan.held_up.as_ref();
+    let unsure = unsure.is_some_and(|h| h.moves && h.stays.is_some());
+    for (place, cmd) in plan.commands.iter().enumerate() {
         output.push(format!("$ cargo {}", cmd.join(" ")));
-        if plan.edits.is_empty() {
+        if plan.edits.is_empty() && !(unsure && place == 0) {
             let mut args = cmd.clone();
             args.push("--dry-run".into());
             output.push(cargo(project, &args)?.stderr.trim().to_owned());
@@ -805,6 +895,7 @@ impl Plan {
                     };
                     self.record(info, change, review)?;
                     let adds = take_along(info, version, &mut review.others);
+                    self.make_way(info, &review.others)?;
                     self.shared_update(info, d, version, rewritten, adds)?;
                 }
                 ("update", Some(d), false) if d.version.contains(',') => {
@@ -898,7 +989,8 @@ impl Plan {
                     Ok(true)
                 })?;
             }
-            return self.record(info, change, review);
+            self.record(info, change, review)?;
+            return self.make_way(info, &review.others);
         }
         if action == "remove" {
             return self.remove_members(info, r, &refs, review);
@@ -948,8 +1040,8 @@ impl Plan {
     /// touched, and every selected entry uses a crates.io version that the new
     /// one can replace on its compatibility line. A new install also moves no
     /// other member, a pin that several members share is not replaced, a
-    /// requirement that members inherit admits one line, and no patch can replace
-    /// the crate.
+    /// requirement that members inherit admits one line, no fork can make Cargo
+    /// refuse, and no patch can replace the crate.
     fn judge(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
         let Some(change) = &self.change else {
             return Ok(());
@@ -977,6 +1069,7 @@ impl Plan {
         self.quick = complete
             && !patch
             && !open
+            && self.held_up.as_ref().is_none_or(|h| h.stays.is_none())
             && !others.iter().any(|(_, fate)| fate.needs_review())
             && new.pre.is_empty()
             && entries.iter().all(|e| {
@@ -1072,11 +1165,17 @@ impl Plan {
                 ));
             }
         }
+        let held = self.held_up.as_ref();
+        let refusal = held.and_then(|h| Some((h.stays.as_ref()?, &h.from)));
+        let refusal = refusal.map(|(who, old)| {
+            format!("Another source also has a version of {name} that fits. Cargo may refuse this {what} while {who} on {old}.")
+        });
         let texts: Vec<_> = [updates, blocks, unclear]
             .into_iter()
             .flatten()
             .chain(moved(&moves))
             .chain(rest.iter().cloned())
+            .chain(refusal)
             .collect();
         if !texts.is_empty() {
             let space = if review.summary.is_empty() { "" } else { ". " };
@@ -1094,6 +1193,22 @@ impl Plan {
         }
         let moves: Vec<_> = moved(&moves).into_iter().chain(rest).collect();
         self.moves = moves.join(" ");
+        Ok(())
+    }
+    /// Queues the command that moves the crates.io package before anything else,
+    /// when a fork makes that necessary. The builder calls it before it queues a
+    /// command, once `take_along` has decided.
+    fn make_way(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
+        let Some(change) = &self.change else {
+            return Ok(());
+        };
+        self.held_up = first_step(info, &self.name, change, others)?;
+        if let (Some(held), Some(version)) = (&self.held_up, change.version())
+            && held.moves
+        {
+            let spec = package_spec(info.lockfile()?, &self.name, &held.from.to_string());
+            self.commands.push(precise(&spec, version));
+        }
         Ok(())
     }
     /// Moves the workspace's version: writes the shared requirement when it has to
@@ -1190,10 +1305,12 @@ impl Plan {
         };
         self.record(info, change, review)?;
         if version.is_empty() || installs {
+            self.make_way(info, &review.others)?;
             self.add_all(adds);
             return Ok(());
         }
         adds.extend(take_along(info, version, &mut review.others));
+        self.make_way(info, &review.others)?;
         if !adds.is_empty() {
             self.add_all(adds);
             self.requirements = true;

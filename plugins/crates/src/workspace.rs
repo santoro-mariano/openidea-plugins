@@ -176,6 +176,62 @@ impl Locked {
     }
 }
 pub type LockedVersions = BTreeMap<(String, String, String), BTreeSet<Locked>>;
+/// The packages that Cargo.lock lists, by name.
+type Listed = BTreeMap<String, Vec<Locked>>;
+
+fn field(package: &toml_edit::Table, key: &str, missing: &str) -> Outcome<String> {
+    let value = package.get(key).and_then(Item::as_str).map(str::to_owned);
+    value.ok_or(missing.to_owned())
+}
+fn listed(packages: &toml_edit::ArrayOfTables) -> Outcome<Listed> {
+    let mut listed = Listed::new();
+    for p in packages {
+        // A dependency names a Git source without the commit.
+        let source = p.get("source").and_then(Item::as_str);
+        let source = source.map(|s| s.split('#').next().unwrap_or(s).to_owned());
+        let version = field(p, "version", "Bad lockfile version")?;
+        let name = field(p, "name", "Bad lockfile name")?;
+        listed
+            .entry(name)
+            .or_default()
+            .push(Locked { version, source });
+    }
+    Ok(listed)
+}
+/// The lines that say what a package of Cargo.lock depends on.
+fn dependency_lines(package: &toml_edit::Table) -> impl Iterator<Item = &str> {
+    let lines = package.get("dependencies").and_then(Item::as_array);
+    lines.into_iter().flatten().filter_map(|v| v.as_str())
+}
+/// The crate that such a line names, and its package: the line has the version
+/// and the source only as far as Cargo needs them to tell packages apart.
+fn named_package<'a, 'b>(
+    line: &'a str,
+    listed: &'b Listed,
+) -> Option<(&'a str, Option<&'b Locked>)> {
+    let mut fields = line.split_whitespace();
+    let name = fields.next()?;
+    let version = fields.next();
+    let from = fields.next().map(|s| s.trim_matches(['(', ')']));
+    let named: Vec<_> = listed
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|package| {
+            version.is_none_or(|v| package.version == v)
+                && from.is_none_or(|from| package.source.as_deref() == Some(from))
+        })
+        .collect();
+    // Cargo names the source when a version has several, unless it is a folder.
+    let package = match named.as_slice() {
+        [package] => Some(*package),
+        several => {
+            let folder = several.iter().find(|p| p.source.is_none());
+            folder.copied().filter(|_| version.is_some())
+        }
+    };
+    Some((name, package))
+}
 /// The versions the lockfile lists for each member, by the member's name and
 /// version and the crate's name.
 pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
@@ -183,45 +239,11 @@ pub fn locked_versions(lock: &DocumentMut) -> Outcome<LockedVersions> {
     let Some(packages) = lock.get("package").and_then(Item::as_array_of_tables) else {
         return Ok(locked);
     };
-    let field = |p: &toml_edit::Table, key, missing: &str| {
-        let value = p.get(key).and_then(Item::as_str).map(str::to_owned);
-        value.ok_or(missing.to_owned())
-    };
-    let mut known: BTreeMap<String, Vec<Locked>> = BTreeMap::new();
-    for p in packages {
-        // A dependency names a Git source without the commit.
-        let source = p.get("source").and_then(Item::as_str);
-        let source = source.map(|s| s.split('#').next().unwrap_or(s).to_owned());
-        let version = field(p, "version", "Bad lockfile version")?;
-        let name = field(p, "name", "Bad lockfile name")?;
-        known
-            .entry(name)
-            .or_default()
-            .push(Locked { version, source });
-    }
+    let known = listed(packages)?;
     for p in packages.iter().filter(|p| !p.contains_key("source")) {
-        let deps = p.get("dependencies").and_then(Item::as_array);
-        for dep in deps.into_iter().flatten().filter_map(|v| v.as_str()) {
-            let mut fields = dep.split_whitespace();
-            let Some(name) = fields.next() else { continue };
-            let version = fields.next();
-            let from = fields.next().map(|s| s.trim_matches(['(', ')']));
-            let named: Vec<_> = known
-                .get(name)
-                .into_iter()
-                .flatten()
-                .filter(|package| {
-                    version.is_none_or(|v| package.version == v)
-                        && from.is_none_or(|from| package.source.as_deref() == Some(from))
-                })
-                .collect();
-            // Cargo names the source when a version has several, unless it is a folder.
-            let package = match named.as_slice() {
-                [package] => package,
-                several => match several.iter().find(|p| p.source.is_none()) {
-                    Some(package) if version.is_some() => package,
-                    _ => continue,
-                },
+        for line in dependency_lines(p) {
+            let Some((name, Some(package))) = named_package(line, &known) else {
+                continue;
             };
             let key = (
                 field(p, "name", "Bad package")?,
@@ -295,6 +317,12 @@ pub fn locked(lock: &DocumentMut, name: &str) -> Vec<semver::Version> {
 /// The versions of `name` in the lockfile, from any source.
 pub fn locked_anywhere(lock: &DocumentMut, name: &str) -> Vec<semver::Version> {
     packages_named(lock, name, |_| true)
+}
+/// Whether Cargo.lock lists a version of `name` from another source than
+/// crates.io that the requirement admits.
+pub fn other_source_fits(lock: &DocumentMut, name: &str, requirement: &str) -> bool {
+    let others = packages_named(lock, name, |source| source != Some(REGISTRY));
+    others.iter().any(|v| admits(requirement, v))
 }
 fn packages_named(
     lock: &DocumentMut,
@@ -428,6 +456,33 @@ impl Workspace {
     /// Cargo.lock as it was loaded, when there is one.
     pub fn lockfile(&self) -> Outcome<Option<&DocumentMut>> {
         parsed_once(&self.lock, &self.files)
+    }
+
+    /// Whether a package that is no member depends on this crates.io version. It
+    /// reads Cargo.lock, so it knows without a graph. A line that names no single
+    /// package counts. A folder outside the workspace is no member: like one, it
+    /// has no source, but not the name and version of one.
+    pub fn dependencies_use(&self, name: &str, version: &semver::Version) -> Outcome<bool> {
+        let lock = self.lockfile()?;
+        let packages = lock.and_then(|lock| lock.get("package")?.as_array_of_tables());
+        let Some(packages) = packages else {
+            return Ok(false);
+        };
+        let known = listed(packages)?;
+        let member = |p: &toml_edit::Table| {
+            let text = |key| p.get(key).and_then(Item::as_str);
+            let version = text("name").and_then(|name| self.member_versions.get(name));
+            !p.contains_key("source") && version.map(String::as_str) == text("version")
+        };
+        let mut lines = packages
+            .iter()
+            .filter(|p| !member(p))
+            .flat_map(dependency_lines)
+            .filter_map(|line| named_package(line, &known));
+        let version = version.to_string();
+        Ok(lines.any(|(named, package)| {
+            named == name && package.is_none_or(|p| p.registry() && p.version == version)
+        }))
     }
 
     /// Whether a crate outside the workspace depends on one of these versions.

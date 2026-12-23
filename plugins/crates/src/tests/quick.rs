@@ -838,6 +838,59 @@ fn an_unreadable_lockfile_fails_only_where_it_is_needed() {
     }
 }
 
+/// Who uses the crates.io `sample` 1.0.0 among the packages that are no members.
+#[test]
+fn a_dependency_of_another_crate_uses_the_version_its_line_names() {
+    let sample = |v: &str, source: &str| {
+        let source = match source {
+            "" => String::new(),
+            source => format!("source='{source}'\n"),
+        };
+        format!("[[package]]\nname='sample'\nversion='{v}'\n{source}")
+    };
+    let one = sample("1.0.0", REG);
+    let two = one.clone() + &sample("2.0.0", REG);
+    let same = one.clone() + &sample("1.0.0", "");
+    let full = format!("sample 1.0.0 ({REG})");
+    let used = "a dependency of another crate stays on 1.0.0.";
+    for (case, packages, user, line, expected) in [
+        ("one package", &one, "util", "sample", true),
+        ("several versions", &two, "util", "sample 1.0.0", true),
+        ("the other version", &two, "util", "sample 2.0.0", false),
+        ("several sources", &same, "util", full.as_str(), true),
+        ("the folder", &same, "util", "sample 1.0.0", false),
+        ("nothing that is there", &one, "util", "sample 3.0.0", true),
+        ("named like a member", &one, "b", "sample", true),
+        ("another crate", &one, "util", "other", false),
+    ] {
+        for source in [REG, ""] {
+            // A folder with a member's name and version cannot be there.
+            if user == "b" && source.is_empty() {
+                continue;
+            }
+            let h = World::default().build();
+            members(&h, json!([entry(None, "^1", REG)]), json!([]));
+            let source = match source {
+                "" => String::new(),
+                source => format!("source='{source}'\n"),
+            };
+            h.add_file(
+                LOCK,
+                &format!(
+                    "{packages}[[package]]\nname='sample'\nversion='1.1.0'\nsource='git+https://example.org/sample'\n[[package]]\nname='a'\nversion='0.1.0'\ndependencies=['{full}']\n[[package]]\nname='b'\nversion='0.1.0'\n[[package]]\nname='{user}'\nversion='0.1.0'\n{source}dependencies=['{line}']\n"
+                ),
+            );
+            let mut p = Panel::default();
+            let deps = call(&h, &mut p, json!({"op":"workspace"})).unwrap()["deps"].clone();
+            assert_eq!(deps[0]["version"], "1.0.0", "{case}");
+            let plan = preview(&h, &mut p, change("upgrade", &["a"], "1.1.0")).unwrap();
+            let summary = plan["summary"].as_str().unwrap();
+            assert_eq!(summary.ends_with(used), expected, "{case}: {summary}");
+            assert_eq!(plan["quick"], !expected, "{case}");
+        }
+    }
+}
+
 #[test]
 fn a_git_entry_gets_no_version_from_crates_io_packages() {
     let h = World::default().build();
