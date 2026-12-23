@@ -929,8 +929,9 @@ impl Plan {
     /// quick only when every other entry is sure to move with it or is not
     /// touched, and every selected entry uses a crates.io version that the new
     /// one can replace on its compatibility line. A new install also moves no
-    /// other member, a pin that several members share is not replaced, and no
-    /// patch can replace the crate.
+    /// other member, a pin that several members share is not replaced, a
+    /// requirement that members inherit admits one line, and no patch can replace
+    /// the crate.
     fn judge(&mut self, info: &Workspace, others: &Others) -> Outcome<()> {
         let Some(change) = &self.change else {
             return Ok(());
@@ -952,8 +953,12 @@ impl Plan {
             // Cargo resolves no new version for these.
             Change::Declares { .. } | Change::Stays { .. } | Change::CargoPicks => false,
         };
+        // Nothing checks afterwards which version an inheriting member got.
+        let open = matches!(change, Change::Expects { declaration, .. }
+            if !on_one_line(&declaration.requirement, &new));
         self.quick = complete
             && !patch
+            && !open
             && !others.iter().any(|(_, fate)| fate.needs_review())
             && new.pre.is_empty()
             && entries.iter().all(|e| {

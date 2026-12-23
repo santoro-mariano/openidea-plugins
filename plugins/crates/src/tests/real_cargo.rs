@@ -414,6 +414,14 @@ impl Fixture {
     fn locked(&self) -> Vec<String> {
         self.versions("sample")
     }
+    /// The versions of `sample` that Cargo.lock lists for a member.
+    fn versions_of(&self, member: &str) -> Vec<String> {
+        let lock = workspace::parse(&disk(&self.host, LOCK)).unwrap();
+        let locked = workspace::locked_versions(&lock).unwrap();
+        let key = (member.into(), "0.1.0".into(), "sample".into());
+        let found = locked.get(&key).into_iter().flatten();
+        found.map(|p| p.version.clone()).collect()
+    }
     fn versions(&self, name: &str) -> Vec<String> {
         let lock = workspace::parse(&disk(&self.host, LOCK)).unwrap();
         lock["package"]
@@ -2585,6 +2593,28 @@ fn real_cargo_reviews_a_change_beside_an_entry_with_a_fork() {
         summary.contains("Cargo may also move sample in b."),
         "{plan}"
     );
+}
+
+/// The declaration admits both lines, and Cargo does not give `c` the version
+/// that the other inheriting member has.
+#[test]
+fn real_cargo_reviews_inheriting_a_requirement_of_several_lines() {
+    let mut f = Setup {
+        shared: "sample = '0'\n",
+        a: INHERIT,
+        b: "sample = '0.7'\n",
+        c: "early = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    assert_eq!(f.locked(), ["0.7.5", "0.8.0"]);
+    let msg = json!({"action":"add","destination":"workspace","name":"sample","members":["c"],"kind":"normal","version":"0.8.0"});
+    let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(f.versions_of("a"), ["0.8.0"]);
+    assert_eq!(f.versions_of("c"), ["0.7.5"]);
 }
 
 #[test]

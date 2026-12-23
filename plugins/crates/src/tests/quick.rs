@@ -264,6 +264,26 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
         ),
         ("inherit", shared_one, inherit("1.2.0"), true),
         (
+            "inherit, several lines",
+            World {
+                root: "0",
+                a: Some((SHARED, &["0.8.0"])),
+                ..World::default()
+            },
+            inherit("0.8.0"),
+            false,
+        ),
+        (
+            "inherit, one 0.x line",
+            World {
+                root: "0.8",
+                a: Some((SHARED, &["0.8.0"])),
+                ..World::default()
+            },
+            inherit("0.8.0"),
+            true,
+        ),
+        (
             "inherit, nothing installed",
             unused,
             inherit("1.2.0"),
