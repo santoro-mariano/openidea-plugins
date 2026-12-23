@@ -410,6 +410,21 @@ fn uses(info: &Workspace, name: &str, change: Option<&Change>, others: &Others) 
     .collect()
 }
 
+/// Refuses to add a name that one of the members has from another source, in any
+/// section or target table. Cargo looks at the key of an entry, not at the crate.
+/// An inherited entry carries the source of its declaration.
+fn own_source(info: &Workspace, members: &[String], key: &str) -> Outcome<()> {
+    let mut taken = info.deps.iter().filter(|d| d.key == key && !d.registry);
+    match taken.find(|d| members.contains(&d.member)) {
+        Some(d) => Err(format!(
+            "{} already has {key} from another source in {}. Cargo needs one source for a name.",
+            d.member,
+            section(&d.kind)?
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Gives the new version to each member's own entry that blocks it on the new
 /// version's line. The others stay: another file has to change, or the new
 /// requirement could take the entry to another major version.
@@ -808,6 +823,9 @@ impl Plan {
             || r.members.iter().any(|m| !info.members.contains_key(m))
         {
             return Err("Select valid workspace members".into());
+        }
+        if action == "add" {
+            own_source(info, &r.members, name)?;
         }
         let refs: Vec<_> = info.deps.iter().filter(|d| d.name == name).collect();
         review.inheritors = refs

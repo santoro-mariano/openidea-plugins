@@ -78,6 +78,8 @@ struct Setup {
     c: &'static str,
     /// The version of a `sample` in the folder `mine`, for members to name.
     fork: &'static str,
+    /// What that package is called.
+    fork_name: &'static str,
     lock: &'static str,
     /// One package `a` at the root, without `[workspace]`.
     single: bool,
@@ -92,6 +94,7 @@ impl Default for Setup {
             b: "",
             c: "",
             fork: "",
+            fork_name: "sample",
             lock: "1.0.0",
             single: false,
             mock_lock: true,
@@ -100,13 +103,19 @@ impl Default for Setup {
     }
 }
 
+/// A second registry, named `other`, with the same crates as crates.io.
+const OTHER_REGISTRY: &str = "[registries.other]\nindex = 'https://example.org/index'\n[source.other]\nregistry = 'https://example.org/index'\nreplace-with = 'fixture'\n";
+
 /// A `sample` of our own, at this version.
 fn write_sample(dir: &Path, version: &str) {
+    write_package(dir, "sample", version);
+}
+fn write_package(dir: &Path, name: &str, version: &str) {
     fs::create_dir_all(dir.join("src")).unwrap();
     fs::write(dir.join("src/lib.rs"), "").unwrap();
     fs::write(
         dir.join("Cargo.toml"),
-        format!("[package]\nname = 'sample'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
+        format!("[package]\nname = '{name}'\nversion = '{version}'\nedition = '2024'\n[features]\ndefault = ['std']\nstd = []\n"),
     )
     .unwrap();
 }
@@ -171,7 +180,7 @@ impl Setup {
         fs::write(
             dir.join(".cargo/config.toml"),
             format!(
-                "[source.crates-io]\nreplace-with = 'fixture'\n[source.fixture]\nlocal-registry = '{}'\n",
+                "[source.crates-io]\nreplace-with = 'fixture'\n[source.fixture]\nlocal-registry = '{}'\n{OTHER_REGISTRY}",
                 manifest_dir.join("src/tests/registry").display()
             ),
         )
@@ -183,7 +192,7 @@ impl Setup {
             let mut exclude = "";
             if !self.fork.is_empty() {
                 exclude = "exclude = ['mine']\n";
-                write_sample(&dir.join("mine"), self.fork);
+                write_package(&dir.join("mine"), self.fork_name, self.fork);
             }
             files.push((
                 ROOT,
@@ -2780,5 +2789,94 @@ fn real_cargo_reviews_a_change_beside_an_unused_patch() {
             );
             assert_eq!(f.files(), before, "{case} {listed}");
         }
+    }
+}
+
+/// Cargo takes one source for a name in all sections of a manifest.
+#[test]
+fn real_cargo_never_gets_a_second_source_for_a_name() {
+    const FOLDER: &str = "[dev-dependencies]\nsample = { path = '../mine' }\n";
+    const REGISTRY: &str = "[dev-dependencies]\nsample = { version = '1.0', registry = 'other' }\n";
+    const TARGET: &str = "[target.'cfg(unix)'.dependencies]\nsample = { path = '../mine' }\n";
+    const INHERITED: &str = "[dev-dependencies]\nsample.workspace = true\n";
+    const EARLY: &str = "[dev-dependencies]\nsample = { package = 'early', path = '../mine' }\n";
+    let own = "sample = '1.0'\n";
+    let folder = "sample = { path = 'mine' }\n";
+    let install = |kind: &str, version: &str, members: &[&str]| json!({"action":"add","destination":"member","name":"sample","members":members,"kind":kind,"version":version});
+    let inherit = |kind: &str| json!({"action":"add","destination":"workspace","name":"sample","members":["a"],"kind":kind,"version":"1.0.0"});
+    let only = |kind: &str| install(kind, "1.0.0", &["a"]);
+    for (shared, a, b, msg, whose) in [
+        ("", FOLDER, "", only("normal"), "a dev-dependencies"),
+        ("", FOLDER, "", only("build"), "a dev-dependencies"),
+        (
+            "",
+            FOLDER,
+            "",
+            install("normal", "", &["a"]),
+            "a dev-dependencies",
+        ),
+        // Beside a declaration, both ways to install, and one that adds it.
+        (own, FOLDER, "", only("normal"), "a dev-dependencies"),
+        (own, FOLDER, "", only("build"), "a dev-dependencies"),
+        (own, FOLDER, "", inherit("normal"), "a dev-dependencies"),
+        (own, FOLDER, "", inherit("build"), "a dev-dependencies"),
+        ("", FOLDER, "", inherit("normal"), "a dev-dependencies"),
+        ("", REGISTRY, "", only("normal"), "a dev-dependencies"),
+        ("", REGISTRY, "", only("build"), "a dev-dependencies"),
+        (own, REGISTRY, "", inherit("normal"), "a dev-dependencies"),
+        (own, REGISTRY, "", inherit("build"), "a dev-dependencies"),
+        ("", TARGET, "", only("build"), "a dependencies"),
+        (folder, INHERITED, "", only("normal"), "a dev-dependencies"),
+        ("", EARLY, "", only("normal"), "a dev-dependencies"),
+        (
+            "",
+            "",
+            FOLDER,
+            install("normal", "1.0.0", &["a", "b"]),
+            "b dev-dependencies",
+        ),
+    ] {
+        let mut f = Setup {
+            shared,
+            a,
+            b,
+            fork: "1.0.0",
+            fork_name: if a == EARLY { "early" } else { "sample" },
+            ..Setup::default()
+        }
+        .build();
+        let case = format!("{shared}{a}{b}{msg}");
+        let before = f.files();
+        let (member, section) = whose.split_once(' ').unwrap();
+        assert_eq!(
+            preview(&f.host, &mut f.panel, msg).unwrap_err(),
+            format!(
+                "{member} already has sample from another source in {section}. Cargo needs one source for a name."
+            ),
+            "{case}"
+        );
+        assert_eq!(f.files(), before, "{case}");
+    }
+}
+
+#[test]
+fn real_cargo_installs_beside_another_name_or_package() {
+    for a in [
+        "[dev-dependencies]\nsample = { package = 'early', version = '1' }\n",
+        "[dev-dependencies]\nmine = { package = 'sample', path = '../mine' }\n",
+    ] {
+        let mut f = Setup {
+            a,
+            fork: "2.0.0",
+            ..Setup::default()
+        }
+        .build();
+        let result = f.change(member("add", &["a"], "1.0.0"));
+        assert!(result["error"].is_null(), "{a}: {result}");
+        assert_eq!(
+            f.requirement("a/Cargo.toml", "dependencies", "sample"),
+            "=1.0.0"
+        );
+        assert!(f.versions_of("a").contains(&"1.0.0".into()), "{a}");
     }
 }
