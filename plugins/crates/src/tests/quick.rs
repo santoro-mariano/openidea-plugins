@@ -556,7 +556,7 @@ fn a_change_names_the_members_it_moves() {
             both_shared,
             shared("1.1.0"),
             true,
-            "Also moves sample to 1.1.0 in a, b.",
+            "Update Cargo.lock for a, b.",
         ),
         (
             both,
@@ -604,16 +604,14 @@ fn a_change_names_the_members_it_moves() {
         }
         h.add_file(LOCK, &lock);
         let mut p = Panel::default();
-        // The summary of a workspace update has named the inheriting members already.
-        let named = msg["destination"] == "root";
         let plan = preview(&h, &mut p, msg).unwrap();
         assert_eq!(plan["quick"], expected_quick, "{plan}");
-        assert_eq!(plan["moves"], moves);
         let summary = plan["summary"].as_str().unwrap();
-        assert!(named || summary.ends_with(moves), "{plan}");
+        assert!(summary.ends_with(moves), "{plan}");
         let reply = apply(&h, &mut p, &plan).unwrap();
         assert!(reply["error"].is_null(), "{reply}");
-        assert_eq!(reply["moves"], moves);
+        // The fake Cargo gives the same versions after the change.
+        assert_eq!(reply["moves"], "");
     }
 }
 
@@ -690,10 +688,8 @@ fn a_workspace_update_says_what_it_writes() {
         .build();
         let plan = preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap();
         assert_eq!(plan["summary"], summary);
-        // The footer of a one-click change has no other list.
-        assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in a, b.");
     }
-    // A member that inherits it for a feature that is off has no version to move.
+    // Also a member that inherits it for a feature that is off.
     let h = World {
         root: "1.0",
         a: inherits,
@@ -702,7 +698,7 @@ fn a_workspace_update_says_what_it_writes() {
     }
     .build();
     let plan = preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap();
-    assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in a.");
+    assert_eq!(plan["summary"], "Update Cargo.lock for a, b.");
 }
 
 /// `b` has a crate that Cargo.lock names no registry for, and there is no graph.
@@ -747,7 +743,6 @@ fn an_inherited_install_states_no_version() {
             plan["summary"],
             "Inherit from workspace in b. Using existing workspace requirement 1"
         );
-        assert_eq!(plan["moves"], "");
         assert_eq!(plan["quick"], quick);
     }
 }
@@ -772,9 +767,11 @@ fn a_declaration_for_nobody_ignores_other_entries() {
             plan["summary"],
             "Declare at the workspace root only. No members will opt in."
         );
-        assert_eq!(plan["moves"], "", "{case}");
         let reply = apply(&h, &mut p, &plan).unwrap();
         assert!(reply["error"].is_null(), "{case}: {reply}");
+        assert_eq!(reply["moves"], "", "{case}");
+        // Nothing can have moved, so nobody looks.
+        assert_eq!(loads(&h), 1, "{case}");
     }
 }
 
@@ -801,8 +798,274 @@ fn a_git_entry_of_the_same_name_is_not_named() {
     let msg = change("upgrade", &["a"], "1.1.0");
     let plan = preview(&h, &mut Panel::default(), msg).unwrap();
     assert_eq!(plan["summary"], "");
-    assert_eq!(plan["moves"], "");
     assert_eq!(plan["quick"], true);
+}
+
+/// How often the workspace was read.
+fn loads(h: &MockHost) -> usize {
+    let runs = h.process_runs();
+    let graphs = runs
+        .iter()
+        .filter(|run| run.args[0] == "metadata" && !run.args.iter().any(|a| a == "--no-deps"));
+    graphs.count()
+}
+
+/// The entries of `sample`: member, key, kind, target and versions.
+type Placed = (
+    &'static str,
+    &'static str,
+    Option<&'static str>,
+    Option<&'static str>,
+    &'static [&'static str],
+);
+/// What Cargo says about a workspace with these entries. `deeper` are the
+/// versions that a dependency of `a` uses.
+fn graph(entries: &[Placed], deeper: &[&str], known: bool) -> Value {
+    let id = |v: &str| format!("sample@{v}");
+    let package = |id: &str, name: &str, version: &str, path: String, dependencies: Vec<Value>| json!({"id":id,"name":name,"version":version,"manifest_path":path,"source":if path.starts_with("/registry") {json!(REG)} else {Value::Null},"dependencies":dependencies});
+    let mut versions = BTreeSet::from_iter(deeper.iter().copied());
+    let mut packages = vec![];
+    let mut nodes = vec![];
+    for name in ["a", "b", "c"] {
+        let own = entries.iter().filter(|(member, ..)| *member == name);
+        let mut dependencies = vec![];
+        let mut deps = vec![];
+        for (_, key, kind, target, installed) in own {
+            let rename = (*key != "sample").then_some(key);
+            dependencies.push(json!({"name":"sample","rename":rename,"source":REG,"req":">=1","kind":kind,"target":target,"features":[],"optional":false,"uses_default_features":true}));
+            versions.extend(installed.iter().copied());
+            let edges = installed.iter();
+            deps.extend(
+                edges.map(|v| json!({"pkg":id(v),"dep_kinds":[{"kind":kind,"target":target}]})),
+            );
+        }
+        if name == "a" && !deeper.is_empty() {
+            deps.push(json!({"pkg":"util","dep_kinds":[{"kind":null,"target":null}]}));
+        }
+        let path = format!("/project/{name}/Cargo.toml");
+        packages.push(package(name, name, "0.1.0", path, dependencies));
+        nodes.push(json!({"id":name,"deps":deps}));
+    }
+    let registry = || "/registry/Cargo.toml".to_owned();
+    for v in versions {
+        packages.push(package(&id(v), "sample", v, registry(), vec![]));
+        nodes.push(json!({"id":id(v),"deps":[]}));
+    }
+    if !deeper.is_empty() {
+        packages.push(package("util", "util", "1.0.0", registry(), vec![]));
+        let edges = deeper.iter();
+        let edges: Vec<_> = edges
+            .map(|v| json!({"pkg":id(v),"dep_kinds":[{"kind":null,"target":null}]}))
+            .collect();
+        nodes.push(json!({"id":"util","deps":edges}));
+    }
+    let resolve = known.then(|| json!({"nodes":nodes}));
+    json!({"workspace_root":"/project","workspace_members":["a","b","c"],"packages":packages,"resolve":resolve})
+}
+
+/// The preview of giving `c` the crate `sample` 1.1.0 beside a declaration. Cargo
+/// says `before` until a command has run and `after` from then on, or fails when
+/// there is none.
+fn installs(
+    before: Value,
+    after: impl Fn() -> Option<Value> + 'static,
+) -> (MockHost, Panel, Value) {
+    let h = World {
+        root: "1",
+        ..World::default()
+    }
+    .build();
+    h.add_file("c/Cargo.toml", "[dependencies]\n");
+    let sample = |v: &str| format!("[[package]]\nname='sample'\nversion='{v}'\nsource='{REG}'\n");
+    let c = "[[package]]\nname='c'\nversion='0.1.0'\ndependencies=['sample 1.1.0']\n";
+    h.add_file(LOCK, &(sample("1.0.0") + &sample("1.1.0") + c));
+    let ran = std::cell::Cell::new(false);
+    h.on_process("cargo", move |args, _| {
+        let mut stdout = String::new();
+        if args[0] == "metadata" {
+            let says = if ran.get() {
+                after()
+            } else {
+                Some(before.clone())
+            };
+            let full = !args.iter().any(|a| a == "--no-deps");
+            match says {
+                Some(says) if !full || !says["resolve"].is_null() => stdout = says.to_string(),
+                _ => return Err(Error::Failed("offline".into())),
+            }
+        } else if changes_files(args) {
+            ran.set(true);
+        }
+        Ok(ProcessOutput {
+            status: Some(0),
+            stdout,
+            stderr: String::new(),
+        })
+    });
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, change("add", &["c"], "1.1.0")).unwrap();
+    (h, p, plan)
+}
+/// Applies that change, and returns what the footer says.
+fn moved(before: Value, after: Option<Value>) -> (MockHost, Panel, Value) {
+    let (h, mut p, plan) = installs(before, move || after.clone());
+    let reply = apply(&h, &mut p, &plan).unwrap();
+    assert!(reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["undo"], "", "{reply}");
+    (h, p, reply["moves"].clone())
+}
+fn changes_files(args: &[String]) -> bool {
+    !args.iter().any(|a| a == "--dry-run")
+}
+
+#[test]
+fn the_footer_says_what_moved() {
+    let b = |versions: &'static [&'static str]| ("b", "sample", None, None, versions);
+    let a = |versions: &'static [&'static str]| ("a", "sample", None, None, versions);
+    let dev = |member: &'static str, versions: &'static [&'static str]| {
+        (member, "sample", Some("dev"), None, versions)
+    };
+    let unix = Some("cfg(unix)");
+    let maybe = "Cargo may have moved sample in b.";
+    for (case, before, after, expected) in [
+        ("stays", vec![b(&["1.0.0"])], vec![b(&["1.0.0"])], ""),
+        (
+            "moves",
+            vec![b(&["1.0.0"])],
+            vec![b(&["1.1.0"])],
+            "Also moved sample to 1.1.0 in b.",
+        ),
+        (
+            "both stay",
+            vec![b(&["1.0.0", "2.0.0"])],
+            vec![b(&["1.0.0", "2.0.0"])],
+            "",
+        ),
+        (
+            "one other of several",
+            vec![b(&["1.0.0", "2.0.0"])],
+            vec![b(&["1.1.0"])],
+            "Also moved sample to 1.1.0 in b.",
+        ),
+        (
+            "one that was there",
+            vec![b(&["1.0.0", "2.0.0"])],
+            vec![b(&["2.0.0"])],
+            maybe,
+        ),
+        ("not known before", vec![b(&[])], vec![b(&["1.1.0"])], maybe),
+        ("not known after", vec![b(&["1.0.0"])], vec![b(&[])], maybe),
+        ("never known", vec![b(&[])], vec![b(&[])], maybe),
+        (
+            "several after",
+            vec![b(&["1.0.0"])],
+            vec![b(&["1.1.0", "2.0.0"])],
+            maybe,
+        ),
+        (
+            "two members, one version",
+            vec![a(&["1.0.0"]), b(&["1.0.0"])],
+            vec![a(&["1.1.0"]), b(&["1.1.0"])],
+            "Also moved sample to 1.1.0 in a, b.",
+        ),
+        (
+            "two members, two versions",
+            vec![a(&["1.0.0"]), b(&["1.0.0"])],
+            vec![a(&["2.1.0"]), b(&["1.1.0"])],
+            "Also moved sample to 1.1.0 in b. Also moved sample to 2.1.0 in a.",
+        ),
+        (
+            "one moves and one may",
+            vec![a(&["1.0.0"]), b(&[])],
+            vec![a(&["1.1.0"]), b(&[])],
+            "Also moved sample to 1.1.0 in a. Cargo may have moved sample in b.",
+        ),
+        (
+            "one of two sections",
+            vec![b(&["1.0.0"]), dev("b", &["2.0.0"])],
+            vec![b(&["1.0.0"]), dev("b", &["2.1.0"])],
+            "Also moved sample to 2.1.0 in b.",
+        ),
+        (
+            "one of two targets",
+            vec![b(&["1.0.0"]), ("b", "sample", None, unix, &["2.0.0"])],
+            vec![b(&["1.0.0"]), ("b", "sample", None, unix, &["2.1.0"])],
+            "Also moved sample to 2.1.0 in b.",
+        ),
+        (
+            "another section and another key",
+            vec![b(&["1.0.0"]), ("b", "mine", Some("dev"), None, &["2.0.0"])],
+            vec![b(&["1.0.0"]), ("b", "mine", Some("dev"), None, &["2.1.0"])],
+            "Also moved sample to 2.1.0 in b.",
+        ),
+        (
+            "another section of the member the change is about",
+            vec![dev("c", &["1.0.0"])],
+            vec![dev("c", &["1.1.0"])],
+            "Also moved sample to 1.1.0 in c (dev-dependencies).",
+        ),
+    ] {
+        let (h, _, moves) = moved(graph(&before, &[], true), Some(graph(&after, &[], true)));
+        assert_eq!(moves, expected, "{case}");
+        assert_eq!(loads(&h), 2, "{case}");
+    }
+}
+
+#[test]
+fn the_footer_needs_no_graph_and_no_answer() {
+    let entries = [("b", "sample", None, None, &["1.0.0"][..])];
+    let before = || graph(&entries, &[], true);
+    let (_, _, moves) = moved(before(), Some(graph(&entries, &[], false)));
+    assert_eq!(moves, "Cargo may have moved sample in b.");
+
+    let (h, mut p, moves) = moved(before(), None);
+    assert_eq!(moves, "Cargo may have moved sample in other members.");
+    let after = read(&h, "c/Cargo.toml");
+    assert!(after.contains("sample"), "{after}");
+    process(&h, before(), false);
+    call(&h, &mut p, json!({"op":"undo"})).unwrap();
+    assert_eq!(read(&h, "c/Cargo.toml"), "[dependencies]\n");
+
+    // Nobody else uses the crate.
+    let (h, _, moves) = moved(graph(&[], &[], true), None);
+    assert_eq!(moves, "");
+    assert_eq!(loads(&h), 1);
+}
+
+/// Cargo can take long to say what moved, and the panel can be closed meanwhile.
+#[test]
+fn undo_is_there_before_the_footer_is_known() {
+    let before = graph(&[("b", "sample", None, None, &["1.0.0"])], &[], true);
+    let (h, mut p, plan) = installs(before, || panic!("interrupted"));
+    assert!(store::load("/project").is_none());
+    let run = std::panic::AssertUnwindSafe(|| apply(&h, &mut p, &plan));
+    assert!(std::panic::catch_unwind(run).is_err());
+    assert!(store::load("/project").is_some());
+}
+
+#[test]
+fn the_footer_says_when_dependencies_of_dependencies_moved() {
+    for (before, after, known, expected) in [
+        (&["1.0.0"][..], &["1.0.0"][..], true, ""),
+        (
+            &["1.0.0"],
+            &["1.1.0"],
+            true,
+            "Dependencies of dependencies moved to another version of sample too.",
+        ),
+        (
+            &["1.0.0"],
+            &["1.1.0"],
+            false,
+            "Dependencies of dependencies may have moved to another version of sample too.",
+        ),
+        // The review did not say that they move.
+        (&["2.0.0"], &["2.0.0"], false, ""),
+    ] {
+        let after = graph(&[], after, known);
+        let (_, _, moves) = moved(graph(&[], before, true), Some(after));
+        assert_eq!(moves, expected, "{before:?} {known}");
+    }
 }
 
 /// Members `a` and `b` with these dependencies, and no dependency graph.

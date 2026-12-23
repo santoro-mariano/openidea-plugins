@@ -501,6 +501,15 @@ impl Workspace {
         })
     }
 
+    /// The crates.io versions of `name` that crates outside the workspace depend on,
+    /// when the graph is known.
+    pub fn dependencies_versions(&self, name: &str) -> Option<BTreeSet<String>> {
+        let uses = self.transitive.iter();
+        let uses = uses.filter(|d| d["name"] == name && d["registry"] == true);
+        let versions = uses.filter_map(|d| Some(d["version"].as_str()?.to_owned()));
+        self.resolved.then(|| versions.collect())
+    }
+
     pub fn candidates(&self) -> impl Iterator<Item = &Dependency> {
         self.deps
             .iter()

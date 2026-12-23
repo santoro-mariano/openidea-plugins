@@ -713,7 +713,9 @@ fn real_cargo_direct_install_beside_a_declaration_is_reviewed() {
     let before = f.files();
     let plan = preview(&f.host, &mut f.panel, member("add", &["b"], "1.0.0")).unwrap();
     assert_eq!(plan["quick"], false, "{plan}");
-    assert_eq!(plan["moves"], "Also moves sample to 1.0.0 in a.");
+    let summary = plan["summary"].as_str().unwrap();
+    let moves = "Also moves sample to 1.0.0 in a.";
+    assert!(summary.ends_with(moves), "{plan}");
     assert_eq!(
         call(
             &f.host,
@@ -724,6 +726,8 @@ fn real_cargo_direct_install_beside_a_declaration_is_reviewed() {
         "Confirm this change in the review first."
     );
     assert_eq!(f.files(), before);
+    let result = f.change(member("add", &["b"], "1.0.0"));
+    assert_eq!(result["moves"], "Also moved sample to 1.0.0 in a.");
 }
 
 #[test]
@@ -1104,7 +1108,6 @@ fn real_cargo_updates_another_pin_after_a_review() {
         let plan = preview(&f.host, &mut f.panel, msg.clone()).unwrap();
         assert_eq!(plan["summary"], summary, "{case}");
         assert_eq!(plan["quick"], false, "{case}");
-        assert_eq!(plan["moves"], "", "{case}");
         let unconfirmed = json!({"op":"apply","token":plan["token"]});
         assert_eq!(
             call(&f.host, &mut f.panel, unconfirmed).unwrap_err(),
@@ -1115,7 +1118,14 @@ fn real_cargo_updates_another_pin_after_a_review() {
         let result = f.change(msg);
         assert!(result["error"].is_null(), "{case}: {result}");
         assert_eq!(f.requirement(path, section, &name), requirement, "{case}");
-        assert_eq!(f.versions(&name), [version], "{case}");
+        assert_eq!(f.versions(&name), [version.as_str()], "{case}");
+        let whose = if path == "a/Cargo.toml" {
+            "a (dev-dependencies)"
+        } else {
+            "b"
+        };
+        let moves = format!("Also moved {name} to {version} in {whose}.");
+        assert_eq!(result["moves"], moves, "{case}");
         if b == detailed {
             let text = disk(&f.host, path);
             assert!(text.contains("default-features = false"), "{text}");
@@ -1611,9 +1621,17 @@ fn real_cargo_sees_an_optional_entry_that_is_off() {
 #[test]
 fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
     let plain = "sample = '1.0'\n";
-    // A manifest edited after Cargo.lock was written.
-    type Edit = fn(&Fixture);
-    let edits: [(&str, &str, Edit, &str, &[&str]); 2] = [
+    /// The case, the entry of `b`, an edit after Cargo.lock was written, the
+    /// summary, the locked versions and the footer.
+    type Case<'a> = (
+        &'a str,
+        &'a str,
+        fn(&Fixture),
+        &'a str,
+        &'a [&'a str],
+        &'a str,
+    );
+    let edits: [Case; 2] = [
         (
             "another line",
             "[dev-dependencies]\nsample = '1'\n",
@@ -1623,6 +1641,8 @@ fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
             },
             "sample in b (dev-dependencies) requires ^2, but its installed version is not known. Cargo may change it too.",
             &["1.1.0", "2.1.0"],
+            // Cargo.lock still had the version from before the edit.
+            "Also moved sample to 2.1.0 in b.",
         ),
         (
             "not in the lockfile yet",
@@ -1630,9 +1650,10 @@ fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
             |f| f.append("b/Cargo.toml", "sample = '1'\n"),
             "sample in b (dependencies) requires ^1, but its installed version is not known. Cargo may change it too.",
             &["1.1.0"],
+            "Cargo may have moved sample in b.",
         ),
     ];
-    for (case, b, edit, summary, locked) in edits {
+    for (case, b, edit, summary, locked, moves) in edits {
         let mut f = Setup {
             a: plain,
             b,
@@ -1645,9 +1666,9 @@ fn real_cargo_reviews_a_change_beside_an_entry_of_unknown_version() {
         let plan = preview(&f.host, &mut f.panel, msg).unwrap();
         assert_eq!(plan["quick"], false, "{case}: {plan}");
         assert_eq!(plan["summary"], summary, "{case}");
-        assert_eq!(plan["moves"], "", "{case}");
         let result = apply(&f.host, &mut f.panel, &plan).unwrap();
         assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(result["moves"], moves, "{case}");
         assert_eq!(disk(&f.host, "b/Cargo.toml"), manifest, "{case}");
         assert_eq!(f.locked(), locked, "{case}");
     }
@@ -1831,7 +1852,7 @@ fn real_cargo_names_every_member_that_changes_line() {
             "",
             shared("2.0.0"),
             "Update Cargo.lock for a, b.",
-            "Also moves sample to 2.0.0 in a, b.",
+            "Also moved sample to 2.0.0 in a, b.",
         ),
         (
             "one member",
@@ -1839,7 +1860,7 @@ fn real_cargo_names_every_member_that_changes_line() {
             "",
             member("upgrade", &["a"], "2.0.0"),
             "Cargo may also move sample in b.",
-            "Cargo may also move sample in b.",
+            "Also moved sample to 2.0.0 in b.",
         ),
         (
             "own and inherited",
@@ -1847,7 +1868,7 @@ fn real_cargo_names_every_member_that_changes_line() {
             any,
             member("upgrade", &["a", "b"], "2.0.0"),
             "Cargo may also move sample in c.",
-            "Cargo may also move sample in c.",
+            "Also moved sample to 2.0.0 in c.",
         ),
     ] {
         let mut f = Setup {
@@ -1862,10 +1883,10 @@ fn real_cargo_names_every_member_that_changes_line() {
         assert_eq!(f.locked(), ["1.0.0"], "{case}");
         let plan = preview(&f.host, &mut f.panel, msg).unwrap();
         assert_eq!(plan["summary"], summary, "{case}");
-        assert_eq!(plan["moves"], moves, "{case}");
         assert_eq!(plan["quick"], false, "{case}");
         let result = apply(&f.host, &mut f.panel, &plan).unwrap();
         assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(result["moves"], moves, "{case}");
         assert_eq!(f.locked(), ["2.0.0"], "{case}");
     }
 }
@@ -1882,10 +1903,10 @@ fn real_cargo_may_keep_a_range_on_another_version() {
     let msg = member("upgrade", &["b"], "2.0.0");
     let plan = preview(&f.host, &mut f.panel, msg).unwrap();
     assert_eq!(plan["summary"], "Cargo may also move sample in a.");
-    assert_eq!(plan["moves"], "Cargo may also move sample in a.");
     assert_eq!(plan["quick"], false);
     let result = apply(&f.host, &mut f.panel, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["moves"], "Also moved sample to 1.0.0 in a.");
     assert_eq!(f.locked(), ["1.0.0", "2.0.0"]);
 }
 
@@ -1900,10 +1921,11 @@ fn real_cargo_names_the_other_section_of_a_selected_member() {
     let plan = preview(&f.host, &mut f.panel, msg).unwrap();
     let moves = "Also moves sample to 1.1.0 in a (dev-dependencies).";
     assert_eq!(plan["summary"], moves);
-    assert_eq!(plan["moves"], moves);
     assert_eq!(plan["quick"], true);
     let result = apply(&f.host, &mut f.panel, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
+    let moved = "Also moved sample to 1.1.0 in a (dev-dependencies).";
+    assert_eq!(result["moves"], moved);
     assert_eq!(
         f.requirement("a/Cargo.toml", "dev-dependencies", "sample"),
         "1.0"
@@ -2590,12 +2612,16 @@ fn real_cargo_reviews_a_change_beside_an_open_range() {
             let plan = preview(&f.host, &mut f.panel, msg).unwrap();
             assert_eq!(plan["quick"], false, "{a}{b}: {plan}");
             let moves = "Cargo may also move sample in b.";
-            // The footer of a workspace update names the inheriting members first.
-            for text in ["moves", "summary"] {
-                assert!(plan[text].as_str().unwrap().ends_with(moves), "{plan}");
-            }
+            let summary = plan["summary"].as_str().unwrap();
+            assert!(summary.ends_with(moves), "{plan}");
             let result = apply(&f.host, &mut f.panel, &plan).unwrap();
             assert!(result["error"].is_null(), "{a}{b}: {result}");
+            // The footer of a workspace update names the inheriting members too.
+            let mut moved = "Also moved sample to 2.1.0 in b.".to_owned();
+            if a == INHERIT {
+                moved.insert_str(0, "Also moved sample to 1.1.0 in a. ");
+            }
+            assert_eq!(result["moves"], moved, "{a}{b}");
             assert_eq!(f.locked(), ["1.1.0", "2.1.0"], "{a}{b}");
         }
     }
@@ -2664,9 +2690,10 @@ fn real_cargo_moves_entries_on_one_line_at_once() {
         let msg = member("upgrade", &["a"], "1.1.0");
         let plan = preview(&f.host, &mut f.panel, msg).unwrap();
         assert_eq!(plan["quick"], true, "{b}{c}: {plan}");
-        assert_eq!(plan["moves"], "Also moves sample to 1.1.0 in b.");
+        assert_eq!(plan["summary"], "Also moves sample to 1.1.0 in b.");
         let result = apply(&f.host, &mut f.panel, &plan).unwrap();
         assert!(result["error"].is_null(), "{b}{c}: {result}");
+        assert_eq!(result["moves"], "Also moved sample to 1.1.0 in b.");
         let mut locked = vec!["1.1.0"];
         locked.extend((!fork.is_empty()).then_some(fork));
         assert_eq!(f.locked(), locked, "{b}{c}");
@@ -3274,8 +3301,11 @@ fn real_cargo_names_the_entries_that_a_patch_can_take() {
         let after = f.versions_of("a");
         if takes.is_empty() {
             assert_eq!(after, before, "{case}");
+            assert_eq!(result["moves"], "", "{case}");
         } else {
             assert_eq!(after, [takes], "{case}");
+            let moved = format!("Also moved sample to {takes} in a.");
+            assert_eq!(result["moves"], moved, "{case}");
         }
     }
 }
@@ -3300,6 +3330,8 @@ fn real_cargo_names_an_entry_on_the_version_that_is_left() {
     let result = apply(&f.host, &mut f.panel, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
     assert_eq!(f.locked(), ["1.1.0"]);
+    let moved = "Also moved sample to 1.1.0 in a (dev-dependencies).";
+    assert_eq!(result["moves"], moved);
 }
 
 /// The fork is on the new line, and the crates.io package on the old one.
@@ -3329,4 +3361,29 @@ fn real_cargo_leaves_an_open_range_beside_a_fork() {
     assert!(f.commands()[0].starts_with("add "), "{:?}", f.commands());
     assert_eq!(f.versions_of("a"), ["2.0.0"]);
     assert_eq!(f.versions_of("b"), ["1.0.0"]);
+    // The review named it, and it stayed.
+    assert_eq!(result["moves"], "");
+}
+
+/// Without a graph the versions come from Cargo.lock, before and after.
+#[test]
+fn real_cargo_says_what_moved_without_a_graph() {
+    for early in [false, true] {
+        let own = "sample = '1.0'\n";
+        let mut f = Setup {
+            a: own,
+            b: own,
+            ..Setup::default()
+        }
+        .build();
+        if early {
+            f.without_graph();
+        }
+        let msg = member("upgrade", &["a"], "1.1.0");
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+        f.without_graph();
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{early}: {result}");
+        assert_eq!(result["moves"], "Also moved sample to 1.1.0 in b.");
+    }
 }

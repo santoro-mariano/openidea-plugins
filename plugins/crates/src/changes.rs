@@ -32,8 +32,25 @@ pub struct Plan {
     held_up: Option<HeldUp>,
     /// The change may apply without the review dialog, unless a cooldown is set.
     quick: bool,
-    /// The sentence that names who else the change moves.
-    moves: String,
+    /// What the change may move, as it was before.
+    watched: Watched,
+}
+
+/// Where an entry stands: its member, kind, target and key.
+type Place = (String, String, Option<String>, String);
+fn place(d: &Dependency) -> Place {
+    let (member, kind) = (d.member.clone(), d.kind.clone());
+    (member, kind, d.target.clone(), d.key.clone())
+}
+/// The versions from before a change, to say afterwards what moved.
+#[derive(Default)]
+struct Watched {
+    /// What to call each entry, and its versions.
+    entries: BTreeMap<Place, (String, String)>,
+    /// The versions dependencies of dependencies use, when the graph is known.
+    deeper: Option<BTreeSet<String>>,
+    /// The review said that those move.
+    said: bool,
 }
 
 /// What a change does to one crate, recorded by the code that builds it.
@@ -575,9 +592,6 @@ struct Review<'a> {
     title: String,
     summary: String,
     inheritors: BTreeSet<String>,
-    /// The summary lists the members that inherit the declaration. The footer
-    /// has no such list, so it names them too.
-    names_inheritors: bool,
     /// The change puts the crate into members, rather than update it there.
     installs: bool,
     /// What the change means for the entries nobody selected.
@@ -673,7 +687,7 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         .collect();
     let reply = json!({"token":plan.token,"summary":review.summary,"title":review.title,"inheritors":review.inheritors,
         "confirmation":review.confirmation,"files":files,"preview":output.join("\n"),
-        "quick":plan.skips_review(),"moves":plan.moves});
+        "quick":plan.skips_review()});
     plan.before = info.files;
     plan.root = info.root;
     Ok((plan, reply))
@@ -903,7 +917,6 @@ impl Plan {
                         ),
                         None => format!("Update {lock}"),
                     };
-                    review.names_inheritors = true;
                     let entry = Entry {
                         rewritten: rewritten.clone(),
                         ..Entry::workspace(d)
@@ -1108,8 +1121,8 @@ impl Plan {
                     .all(|v| v.cmp_precedence(&new) == Ordering::Equal));
         Ok(())
     }
-    /// Says what the change means for the entries nobody selected: all of it in
-    /// the summary, and who moves for the footer.
+    /// Says in the summary what the change means for the entries nobody selected,
+    /// and keeps their versions for the footer.
     fn describe(&mut self, info: &Workspace, review: &mut Review) -> Outcome<()> {
         let Some(change) = &self.change else {
             return Ok(());
@@ -1123,23 +1136,25 @@ impl Plan {
             .map(|d| &d.member)
             .chain(change.gains())
             .collect();
+        // The change is about this member already, in another section.
+        let label = |d: &Dependency| -> Outcome<String> {
+            Ok(if selected.contains(&d.member) && !change.selects(d) {
+                format!("{} ({})", d.member, section(&d.kind)?)
+            } else {
+                d.member.clone()
+            })
+        };
         let (mut updates, mut blocks, mut unclear) = (vec![], vec![], vec![]);
         let (mut moves, mut may_move) = (BTreeSet::new(), BTreeSet::new());
         for (d, fate) in &review.others {
             let (member, req, section) = (&d.member, &d.req, section(&d.kind)?);
             let entry = format!("{name} in {member} ({section})");
-            // The change is about this member already, in another section.
-            let label = if selected.contains(member) {
-                format!("{member} ({section})")
-            } else {
-                member.clone()
-            };
             match fate {
                 Fate::Moves => {
-                    moves.insert(label);
+                    moves.insert(label(d)?);
                 }
                 Fate::MayMove => {
-                    may_move.insert(label);
+                    may_move.insert(label(d)?);
                 }
                 Fate::Updates(new) => {
                     updates.push(format!("Also updates {entry} from {req} to {new}."));
@@ -1186,6 +1201,7 @@ impl Plan {
                 rest.push(format!(
                     "Dependencies of dependencies move to {name} {new} too."
                 ));
+                self.watched.said = true;
             }
         }
         let held = self.held_up.as_ref();
@@ -1197,7 +1213,7 @@ impl Plan {
             .into_iter()
             .flatten()
             .chain(moved(&moves))
-            .chain(rest.iter().cloned())
+            .chain(rest)
             .chain(refusal)
             .collect();
         if !texts.is_empty() {
@@ -1205,17 +1221,15 @@ impl Plan {
             review.summary =
                 review.summary.trim_end_matches('.').to_owned() + space + &texts.join(" ");
         }
-        if review.names_inheritors {
-            let inheriting = info.deps.iter().filter(|d| {
-                d.name == *name
-                    && change.selects(d)
-                    && !d.version.is_empty()
-                    && change.version().is_some_and(|new| d.version != new)
-            });
-            moves.extend(inheriting.map(|d| d.member.clone()));
+        // The page names the entries it changes, but not who inherits a declaration.
+        let workspace = change.entries().iter().any(|e| e.member.is_none());
+        for d in &info.deps {
+            if d.name == *name && d.registry && (workspace || !change.selects(d)) {
+                let entry = (label(d)?, d.version.clone());
+                self.watched.entries.insert(place(d), entry);
+            }
         }
-        let moves: Vec<_> = moved(&moves).into_iter().chain(rest).collect();
-        self.moves = moves.join(" ");
+        self.watched.deeper = info.dependencies_versions(name);
         Ok(())
     }
     /// Queues the command that moves the crates.io package before anything else,
@@ -1506,13 +1520,81 @@ impl Plan {
                 output
             };
         }
-        let moves = if error.is_none() {
-            self.moves.as_str()
+        // After `keep`: Undo is there, however long Cargo takes for this.
+        let moves = if error.is_none() && !unchanged {
+            self.moved_entries(project)
         } else {
-            ""
+            String::new()
         };
         let changes: String = changes.chars().take(60000).collect();
         Ok(json!({"diff":changes,"error":error,"moves":moves,"undo":undo,"unchanged":unchanged}))
+    }
+    /// Says which of the watched entries got another version. A workspace that
+    /// cannot be read any more is no error, since the change is done.
+    ///
+    /// Two entries of one crate in one section share a list, so a swap between
+    /// them is not seen. Without the graph an equal list does not prove that the
+    /// entry stayed, and nothing is said. A change of source at the same version
+    /// is not named. With two patches of one crate the review can miss a member.
+    fn moved_entries(&self, project: &host::Project) -> String {
+        match &self.change {
+            Some(
+                Change::Installs { .. }
+                | Change::Expects { .. }
+                | Change::Stays { .. }
+                | Change::CargoPicks,
+            ) => {}
+            // Nobody uses a new declaration yet.
+            Some(Change::Declares { .. }) | None => return String::new(),
+        }
+        let (name, watched) = (&self.name, &self.watched);
+        let deeper = watched.deeper.as_ref();
+        if watched.entries.is_empty() && deeper.is_none_or(BTreeSet::is_empty) {
+            return String::new();
+        }
+        let Ok(info) = Workspace::load(project) else {
+            return format!("Cargo may have moved {name} in other members.");
+        };
+        let now: BTreeMap<_, _> = info.deps.iter().map(|d| (place(d), &d.version)).collect();
+        let mut moved: BTreeMap<semver::Version, BTreeSet<&str>> = BTreeMap::new();
+        let mut may_move = BTreeSet::new();
+        for (place, (label, before)) in &watched.entries {
+            let after = now.get(place).map_or("", |version| version.as_str());
+            if after == before && !after.is_empty() {
+                continue;
+            }
+            // Several versions do not parse as one.
+            match semver::Version::parse(after) {
+                Ok(new) if !before.is_empty() && before.split(", ").all(|v| v != after) => {
+                    moved.entry(new).or_default().insert(label);
+                }
+                _ => {
+                    may_move.insert(label.as_str());
+                }
+            }
+        }
+        let names = |labels: BTreeSet<&str>| labels.into_iter().collect::<Vec<_>>().join(", ");
+        let mut texts: Vec<_> = moved
+            .into_iter()
+            .map(|(new, labels)| format!("Also moved {name} to {new} in {}.", names(labels)))
+            .collect();
+        if !may_move.is_empty() {
+            texts.push(format!(
+                "Cargo may have moved {name} in {}.",
+                names(may_move)
+            ));
+        }
+        match (deeper, info.dependencies_versions(name)) {
+            (Some(before), Some(after)) if *before != after => texts.push(format!(
+                "Dependencies of dependencies moved to another version of {name} too."
+            )),
+            (Some(_), Some(_)) => {}
+            _ if watched.said => texts.push(format!(
+                "Dependencies of dependencies may have moved to another version of {name} too."
+            )),
+            _ => {}
+        }
+        texts.join(" ")
     }
     /// Whether the entry has the version, of those `found` for it. The lockfile
     /// lists a member's versions, not which entry uses which.
@@ -2090,6 +2172,13 @@ mod tests {
                 Some("2.0.0"),
                 &[("a", "^1", "1.0.0"), ("b", ">=1", "1.0.0")],
                 Some(("b", Fate::MayMove)),
+            ),
+            (
+                "a new requirement and another version than its own",
+                "2.0.0",
+                Some("2.0.0"),
+                &[("a", "^1", "1.0.0"), ("b", ">=1", "0.9.0, 1.1.0")],
+                None,
             ),
             (
                 "another version is there for it",

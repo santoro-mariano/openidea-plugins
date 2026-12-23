@@ -351,9 +351,9 @@ fn preview_beside_a_patch(c: &mut Criterion) {
             |(host, mut panel)| {
                 let reply = send(&host, &mut panel, &message);
                 assert_eq!(reply["quick"], false, "{reply}");
-                let moves = reply["moves"].as_str().unwrap();
+                let summary = reply["summary"].as_str().unwrap();
                 assert!(
-                    moves.ends_with("may also move shared00 in member00."),
+                    summary.ends_with("may also move shared00 in member00."),
                     "{reply}"
                 );
                 (host, panel)
