@@ -1590,16 +1590,22 @@ fn set_requirement(doc: &mut DocumentMut, key: &str, requirement: &str) -> Outco
     Ok(true)
 }
 
-/// Names a package of Cargo.lock for `cargo update -p`. A fork can have the
-/// version too, so a crates.io package is named with its source. One that a
+/// Names a package of Cargo.lock for `cargo update -p`. Its name and version are
+/// enough, unless a fork has the version too: then a crates.io package is named
+/// with its source, a form that older Cargo versions may not read. One that a
 /// patch supplies has no such name and gets its version only. Cargo refuses that
 /// when the patch and a member's own source are at the same version.
 fn package_spec(lock: Option<&DocumentMut>, name: &str, version: &str) -> String {
-    let listed = lock.is_some_and(|lock| {
-        let versions = locked(lock, name);
-        versions.iter().any(|v| v.to_string() == version)
+    let parsed = semver::Version::parse(version).ok();
+    let ambiguous = lock.zip(parsed).is_some_and(|(lock, version)| {
+        let same = |listed: Vec<semver::Version>| {
+            let same = listed.iter().filter(|v| v.cmp_precedence(&version).is_eq());
+            same.count()
+        };
+        let crates_io = same(locked(lock, name));
+        crates_io > 0 && same(locked_anywhere(lock, name)) > crates_io
     });
-    if listed {
+    if ambiguous {
         format!("{REGISTRY}#{name}@{version}")
     } else {
         format!("{name}@{version}")
@@ -2024,6 +2030,40 @@ mod tests {
                 expected,
                 "{requirement} beside {other} of {member}: {version}"
             );
+        }
+    }
+
+    #[test]
+    fn a_package_is_named_with_its_source_when_a_fork_has_the_version() {
+        const FORK: &str = "git+https://example.org/sample#0123";
+        let full = format!("{REGISTRY}#sample@1.0.0");
+        let build = format!("{REGISTRY}#sample@1.0.0+a");
+        for (packages, version, expected) in [
+            (&[("1.0.0", REGISTRY)][..], "1.0.0", "sample@1.0.0"),
+            (
+                &[("1.0.0", REGISTRY), ("1.1.0", FORK)],
+                "1.0.0",
+                "sample@1.0.0",
+            ),
+            (&[("1.0.0", FORK)], "1.0.0", "sample@1.0.0"),
+            (&[("1.0.0", REGISTRY), ("1.0.0", FORK)], "1.0.0", &full),
+            // Cargo does not tell two versions apart by their build metadata.
+            (
+                &[("1.0.0+a", REGISTRY), ("1.0.0+b", FORK)],
+                "1.0.0+a",
+                &build,
+            ),
+            (&[("1.0.0", REGISTRY), ("1.0.0", FORK)], "one", "sample@one"),
+        ] {
+            let lock: String = packages
+                .iter()
+                .map(|(v, source)| {
+                    format!("[[package]]\nname = 'sample'\nversion = '{v}'\nsource = '{source}'\n")
+                })
+                .collect();
+            let lock = parse(&lock).unwrap();
+            let spec = package_spec(Some(&lock), "sample", version);
+            assert_eq!(spec, expected, "{packages:?}");
         }
     }
 

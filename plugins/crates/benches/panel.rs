@@ -363,12 +363,12 @@ fn preview_beside_a_patch(c: &mut Criterion) {
     });
 }
 
-/// Every crate of the workspace, each named with its source.
+/// Every crate of the workspace, each looked up in Cargo.lock to name it.
 fn preview_update_all(c: &mut Criterion) {
     let project = project();
     let specs: Vec<_> = (0..SHARED).map(|i| format!("shared{i:02}@1.0.0")).collect();
     let message = json!({"op":"preview","action":"updateAll","scope":"","specs":specs});
-    let last = format!("-p {REGISTRY}#shared{:02}@1.0.0", SHARED - 1);
+    let last = format!("-p shared{:02}@1.0.0", SHARED - 1);
     c.bench_function("preview update all", |bencher| {
         bencher.iter_batched(
             || (host(&project), Panel::default()),
