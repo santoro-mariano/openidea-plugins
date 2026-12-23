@@ -1356,6 +1356,15 @@ impl Plan {
                 if !installs {
                     return Err("Choose a version of an installed dependency".into());
                 }
+                // The page showed an entry that is gone. Cargo would add the crate
+                // again, from a root declaration of that name or at a version it picks.
+                if version.is_empty() {
+                    return Err(format!(
+                        "{member} no longer has {} in [{}]. Refresh and try again.",
+                        r.name,
+                        section(&r.kind)?
+                    ));
+                }
                 gains.push(member.clone());
                 adds.push(Add::choices(info, r, member, None));
             }
@@ -1366,10 +1375,8 @@ impl Plan {
                 entries,
                 gains,
             }
-        } else if gains.is_empty() {
-            Change::Stays { entries }
         } else {
-            Change::CargoPicks
+            Change::Stays { entries }
         };
         self.record(info, change, review)?;
         if version.is_empty() || installs {

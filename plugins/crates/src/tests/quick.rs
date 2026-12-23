@@ -311,18 +311,6 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
             false,
         ),
         (
-            "add without version",
-            direct,
-            change("add", &["b"], ""),
-            false,
-        ),
-        (
-            "add without version, also where it is",
-            direct,
-            change("add", &["a", "b"], ""),
-            false,
-        ),
-        (
             "install directly, the locked one",
             shared_one,
             change("add", &["b"], "1.1.0"),
@@ -367,6 +355,27 @@ fn cases() -> Vec<(&'static str, World, Value, bool)> {
             false,
         ),
     ]
+}
+
+/// Only an install names a version, so without one the entry has to be there.
+#[test]
+fn an_add_without_a_version_needs_the_entry() {
+    let direct = World {
+        a: Some(("^1", &["1.1.0"])),
+        ..World::default()
+    };
+    for members in [&["b"][..], &["a", "b"]] {
+        let refused = preview(
+            &direct.build(),
+            &mut Panel::default(),
+            change("add", members, ""),
+        );
+        assert_eq!(
+            refused.unwrap_err(),
+            "b no longer has sample in [dependencies]. Refresh and try again.",
+            "{members:?}"
+        );
+    }
 }
 
 #[test]

@@ -447,6 +447,26 @@ impl Fixture {
             .filter(|run| run.args[0] != "metadata" && changes_files(&run.args));
         runs.map(|run| run.args.join(" ")).collect()
     }
+    /// Name, rename, requirement and kind of each dependency, as Cargo reads them.
+    fn entries_of(&self, member: &str) -> Vec<Value> {
+        let args = words(&[
+            "metadata",
+            "--format-version",
+            "1",
+            "--offline",
+            "--no-deps",
+        ]);
+        sync_out();
+        let out = real(&self.disk.dir, &args);
+        assert_eq!(out.status, Some(0), "{}", out.stderr);
+        let metadata: Value = serde_json::from_str(&out.stdout).unwrap();
+        let packages = metadata["packages"].as_array().unwrap();
+        let package = packages.iter().find(|p| p["name"] == member).unwrap();
+        let dependencies = package["dependencies"].as_array().unwrap().iter();
+        dependencies
+            .map(|d| json!([d["name"], d["rename"], d["req"], d["kind"]]))
+            .collect()
+    }
     /// The versions of `sample` that Cargo.lock lists for a member.
     fn versions_of(&self, member: &str) -> Vec<String> {
         let lock = workspace::parse(&disk(&self.host, LOCK)).unwrap();
@@ -475,6 +495,16 @@ fn shared(version: &str) -> Value {
 }
 fn member(action: &str, members: &[&str], version: &str) -> Value {
     json!({"action":action,"destination":"member","name":"sample","members":members,"kind":"normal","version":version})
+}
+type Read = (
+    &'static str,
+    Option<&'static str>,
+    &'static str,
+    Option<&'static str>,
+);
+/// What `entries_of` gives for these.
+fn entries(list: &[Read]) -> Vec<Value> {
+    list.iter().map(|entry| json!(entry)).collect()
 }
 fn error(result: &Value) -> &str {
     result["error"]
@@ -3069,15 +3099,6 @@ fn real_cargo_says_when_it_picks_the_version() {
         assert!(result["error"].is_null(), "{a}{b}: {result}");
         assert_eq!(result["moves"], moves, "{a}{b}");
     }
-
-    let mut f = Setup {
-        a: own,
-        ..Setup::default()
-    }
-    .build();
-    let plan = preview(&f.host, &mut f.panel, member("add", &["b"], "")).unwrap();
-    assert_eq!(plan["quick"], false, "{plan}");
-    assert_eq!(plan["summary"], picks);
 }
 
 /// What an update to 1.1.0 needs when a fork of the crate is there too.
@@ -3776,5 +3797,67 @@ fn real_cargo_reports_a_move_beside_a_fork_and_other_keys() {
             result["moves"], "Also moved sample to 1.1.0 in b.",
             "{case}"
         );
+    }
+}
+
+/// The page can still show an entry that is gone. Cargo would then add the crate
+/// again, from the root declaration of that name or at a version it picks.
+#[test]
+fn real_cargo_adds_no_crate_that_a_member_lost() {
+    const EARLY: &str = "sample = { package = 'early', version = '1' }\n";
+    const OWN: &str = "sample = '1.0'\n";
+    const DEV: &str = "[dev-dependencies]\nsample = '1.0'\n";
+    const BOTH: &str = "sample = '1.0'\n[dev-dependencies]\nsample = '1.0'\n";
+    for (kind, section, a, b, normal) in [
+        ("normal", "dependencies", OWN, OWN, vec![]),
+        (
+            "dev",
+            "dev-dependencies",
+            BOTH,
+            DEV,
+            vec![("sample", None, "^1.0", None)],
+        ),
+    ] {
+        for (shared, c) in [(EARLY, INHERIT), ("", "")] {
+            for members in [&["a"][..], &["a", "b"], &["b", "a"]] {
+                let case = format!("{kind} {shared}{members:?}");
+                let of_kind = |mut msg: Value| {
+                    msg["kind"] = json!(kind);
+                    msg
+                };
+                let mut f = Setup {
+                    shared,
+                    a,
+                    b,
+                    c,
+                    ..Setup::default()
+                }
+                .build();
+                let removed = f.change(of_kind(member("remove", &["a"], "")));
+                assert!(removed["error"].is_null(), "{case}: {removed}");
+                assert!(disk(&f.host, ROOT).contains(shared), "{case}");
+                assert_eq!(f.entries_of("a"), entries(&normal), "{case}");
+
+                let (files, commands) = (f.files(), f.commands().len());
+                let mut msg = of_kind(member("add", members, ""));
+                msg["defaults"] = json!(false);
+                assert_eq!(
+                    preview(&f.host, &mut f.panel, msg).unwrap_err(),
+                    format!("a no longer has sample in [{section}]. Refresh and try again."),
+                    "{case}"
+                );
+                assert_eq!(f.files(), files, "{case}");
+                assert_eq!(f.commands().len(), commands, "{case}");
+
+                let msg = of_kind(member("add", &["a"], "1.0.0"));
+                let plan = preview(&f.host, &mut f.panel, msg).unwrap();
+                assert_eq!(plan["quick"], true, "{case}: {plan}");
+                let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+                assert!(result["error"].is_null(), "{case}: {result}");
+                let installed = ("sample", None, "=1.0.0", (kind == "dev").then_some(kind));
+                let expected = [normal.as_slice(), &[installed]].concat();
+                assert_eq!(f.entries_of("a"), entries(&expected), "{case}");
+            }
+        }
     }
 }
