@@ -405,6 +405,44 @@ fn preview_beside_a_fork_that_fits(c: &mut Criterion) {
     });
 }
 
+/// Nobody inherits the declaration, so Cargo picks the version, and every other
+/// member has an entry of its own that can move.
+fn preview_an_inherit_that_cargo_resolves(c: &mut Criterion) {
+    let mut project = project();
+    for (_, manifest) in &mut project.files[1..=MEMBERS] {
+        *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"1\"");
+    }
+    let (_, manifest) = &mut project.files[1];
+    *manifest = manifest.replace("shared00 = \"1\"\n", "");
+    let mut metadata: Value = serde_json::from_str(&project.metadata).unwrap();
+    for list in ["/packages/0/dependencies", "/resolve/nodes/0/deps"] {
+        let list = metadata.pointer_mut(list).unwrap();
+        list.as_array_mut().unwrap().remove(0);
+    }
+    project.metadata = metadata.to_string();
+    let (_, lock) = project.files.last_mut().unwrap();
+    *lock = lock.replacen("[\"shared00\", ", "[", 1);
+    let message = json!({"op":"preview","action":"add","destination":"workspace","name":"shared00",
+        "version":"1.0.0","members":["member00"],"kind":"normal"});
+    c.bench_function("preview an inherit that Cargo resolves", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                let summary = reply["summary"].as_str().unwrap();
+                assert!(
+                    summary.ends_with(
+                        "Cargo picks the version and may move other entries of shared00."
+                    ),
+                    "{reply}"
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// Every crate of the workspace, each looked up in Cargo.lock to name it.
 fn preview_update_all(c: &mut Criterion) {
     let project = project();
@@ -577,6 +615,28 @@ fn failed_apply(c: &mut Criterion) {
     });
 }
 
+/// The lockfile stays as it is, so the check at the end runs Cargo once more and
+/// then fails.
+fn apply_that_cannot_reach_the_version(c: &mut Criterion) {
+    let project = project();
+    let message = json!({"op":"preview","action":"update","destination":"root","name":"shared00",
+        "version":"1.1.0","members":[],"kind":"normal"});
+    c.bench_function("apply that cannot reach the version", |bencher| {
+        bencher.iter_batched(
+            || planned(&project, &message),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert_eq!(
+                    applied["error"], "Cargo kept shared00 1.0.0 for member00, not 1.1.0.",
+                    "{applied}"
+                );
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     load_workspace,
@@ -589,10 +649,12 @@ criterion_group!(
     preview_own_and_inherited,
     preview_beside_a_patch,
     preview_beside_a_fork_that_fits,
+    preview_an_inherit_that_cargo_resolves,
     preview_update_all,
     apply_and_undo,
     update_two_pins,
     apply_beside_an_own_source,
-    failed_apply
+    failed_apply,
+    apply_that_cannot_reach_the_version
 );
 criterion_main!(benches);
