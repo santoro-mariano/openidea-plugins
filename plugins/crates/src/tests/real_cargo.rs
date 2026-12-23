@@ -3405,7 +3405,8 @@ fn real_cargo_says_that_dependencies_move_without_a_graph() {
     for (a, b, outer, member_moves, member_moved, quick) in [
         (OWN, own, "1.0", b_moves, b_moved, true),
         (OWN, "", "1.0", "", "", true),
-        // Two versions are left, and the folder uses the second.
+        // Two versions are left, and the folder uses the first or the second.
+        (INHERITS, own, "1.0", b_moves, b_moved, false),
         (INHERITS, own, ">=1.0, <3", b_moves, b_moved, false),
     ] {
         for without_graph in [false, true] {
