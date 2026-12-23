@@ -733,7 +733,14 @@ fn an_entry_of_unknown_version_opens_the_review() {
 /// The declaration decides the version, not the one the request names.
 #[test]
 fn an_inherited_install_states_no_version() {
-    for (installed, quick) in [(&["1.1.0"][..], true), (&[], false)] {
+    for (installed, quick, picks) in [
+        (&["1.1.0"][..], true, ""),
+        (
+            &[],
+            false,
+            ". Cargo picks the version and may move other entries of sample.",
+        ),
+    ] {
         let h = World {
             root: "1",
             a: Some((SHARED, installed)),
@@ -744,7 +751,7 @@ fn an_inherited_install_states_no_version() {
         assert_eq!(plan["title"], "Add sample");
         assert_eq!(
             plan["summary"],
-            "Inherit from workspace in b. Using existing workspace requirement 1"
+            format!("Inherit from workspace in b. Using existing workspace requirement 1{picks}")
         );
         assert_eq!(plan["quick"], quick);
     }

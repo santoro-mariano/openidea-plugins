@@ -1213,6 +1213,14 @@ impl Plan {
                 self.watched.said = true;
             }
         }
+        // There is no version to compare the entries with, so none is named.
+        if matches!(change, Change::CargoPicks)
+            && info.deps.iter().any(|d| d.name == *name && d.registry)
+        {
+            rest.push(format!(
+                "Cargo picks the version and may move other entries of {name}."
+            ));
+        }
         let held = self.held_up.as_ref();
         let refusal = held.and_then(|h| Some((h.stays.as_ref()?, &h.from)));
         let refusal = refusal.map(|(who, old)| {

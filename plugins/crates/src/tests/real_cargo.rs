@@ -3028,6 +3028,51 @@ fn real_cargo_restores_the_lockfile_that_the_final_check_moved() {
     }
 }
 
+/// Nobody inherits the declaration, so no version is known for it yet.
+#[test]
+fn real_cargo_says_when_it_picks_the_version() {
+    const DEV: &str = "[dev-dependencies]\nsample = '1.0'\n";
+    let own = "sample = '1.0'\n";
+    let inherits = "Inherit from workspace in b. Using existing workspace requirement =1.0.0";
+    let picks = "Cargo picks the version and may move other entries of sample.";
+    for (a, b, moves) in [
+        (own, "", "Also moved sample to 1.0.0 in a."),
+        ("", DEV, "Also moved sample to 1.0.0 in b."),
+        ("", "", ""),
+        // Another registry has another crate of the name.
+        ("sample = { version = '1.0', registry = 'other' }\n", "", ""),
+    ] {
+        let mut f = Setup {
+            shared: PIN,
+            a,
+            b,
+            lock: "1.2.0",
+            ..Setup::default()
+        }
+        .build();
+        let plan = preview(&f.host, &mut f.panel, inherit(&["b"], "1.0.0")).unwrap();
+        assert_eq!(plan["quick"], false, "{a}{b}");
+        let summary = if moves.is_empty() {
+            inherits.to_owned()
+        } else {
+            format!("{inherits}. {picks}")
+        };
+        assert_eq!(plan["summary"], summary, "{a}{b}");
+        let result = apply(&f.host, &mut f.panel, &plan).unwrap();
+        assert!(result["error"].is_null(), "{a}{b}: {result}");
+        assert_eq!(result["moves"], moves, "{a}{b}");
+    }
+
+    let mut f = Setup {
+        a: own,
+        ..Setup::default()
+    }
+    .build();
+    let plan = preview(&f.host, &mut f.panel, member("add", &["b"], "")).unwrap();
+    assert_eq!(plan["quick"], false, "{plan}");
+    assert_eq!(plan["summary"], picks);
+}
+
 /// What an update to 1.1.0 needs when a fork of the crate is there too.
 struct Beside {
     case: &'static str,
