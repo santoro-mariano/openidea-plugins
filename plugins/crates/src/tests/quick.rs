@@ -610,8 +610,11 @@ fn a_change_names_the_members_it_moves() {
         assert!(summary.ends_with(moves), "{plan}");
         let reply = apply(&h, &mut p, &plan).unwrap();
         assert!(reply["error"].is_null(), "{reply}");
-        // The fake Cargo gives the same versions after the change.
+        // The fake Cargo gives the same versions after the change. When no file
+        // changed, nobody looks.
         assert_eq!(reply["moves"], "");
+        let looks = reply["unchanged"] == false;
+        assert_eq!(loads(&h), 1 + usize::from(looks), "{reply}");
     }
 }
 
@@ -1044,6 +1047,18 @@ fn the_footer_needs_no_graph_and_no_answer() {
     assert_eq!(loads(&h), 1);
 }
 
+/// Every file is back, so nothing moved, also where the versions are not known.
+#[test]
+fn a_failed_change_reports_no_move() {
+    let unknown = || graph(&[("b", "sample", None, None, &[])], &[], true);
+    let (h, mut p, plan) = installs(unknown(), || None);
+    process(&h, unknown(), true);
+    let reply = apply(&h, &mut p, &plan).unwrap();
+    assert!(!reply["error"].is_null(), "{reply}");
+    assert_eq!(reply["moves"], "");
+    assert_eq!(loads(&h), 1);
+}
+
 /// Cargo can take long to say what moved, and the panel can be closed meanwhile.
 #[test]
 fn undo_is_there_before_the_footer_is_known() {
@@ -1078,6 +1093,19 @@ fn the_footer_says_when_dependencies_of_dependencies_moved() {
         let (_, _, moves) = moved(graph(&[], before, true), Some(after));
         assert_eq!(moves, expected, "{before:?} {known}");
     }
+
+    // They use a fork, which is another crate.
+    let fork = |version| {
+        let mut says = graph(&[], &[version], true);
+        for package in says["packages"].as_array_mut().unwrap() {
+            if package["name"] == "sample" {
+                package["source"] = json!("git+https://example.org/sample");
+            }
+        }
+        says
+    };
+    let (_, _, moves) = moved(fork("1.0.0"), Some(fork("1.1.0")));
+    assert_eq!(moves, "");
 }
 
 /// Members `a` and `b` with these dependencies, and no dependency graph.
