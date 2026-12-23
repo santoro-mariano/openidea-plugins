@@ -791,6 +791,24 @@ fn entry(rename: Option<&str>, req: &str, source: &str) -> Value {
     json!({"name":"sample","rename":rename,"source":source,"req":req,"features":[],"optional":false,"uses_default_features":true})
 }
 
+/// Only an entry whose version the graph does not give needs Cargo.lock.
+#[test]
+fn an_unreadable_lockfile_fails_only_where_it_is_needed() {
+    for (a, error) in [
+        (json!([]), None),
+        (json!([entry(None, "^1", REG)]), Some("TOML parse error")),
+    ] {
+        let h = World::default().build();
+        members(&h, a, json!([]));
+        h.add_file(LOCK, "<<<<<<< HEAD\nversion = 4\n");
+        let reply = call(&h, &mut Panel::default(), json!({"op":"workspace"}));
+        match error {
+            None => assert_eq!(reply.unwrap()["deps"], json!([])),
+            Some(error) => assert!(reply.unwrap_err().starts_with(error)),
+        }
+    }
+}
+
 #[test]
 fn a_git_entry_gets_no_version_from_crates_io_packages() {
     let h = World::default().build();

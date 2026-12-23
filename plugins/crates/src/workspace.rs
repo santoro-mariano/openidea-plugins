@@ -1,5 +1,6 @@
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use toml_edit::{DocumentMut, Item};
 
 pub const REGISTRY: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -101,6 +102,8 @@ pub struct Workspace {
     resolved: bool,
     #[serde(skip)]
     pub files: BTreeMap<String, String>,
+    #[serde(skip)]
+    lock: OnceCell<DocumentMut>,
     #[serde(skip)]
     pub root: String,
     /// The package version of each member, as Cargo.lock names it.
@@ -316,8 +319,8 @@ fn packages_named(
 /// unused. A patch that is only in Cargo's configuration file is not seen until
 /// Cargo.lock lists it. A change can then apply at once, and when Cargo keeps
 /// another version the check after it fails and every file is restored.
-pub fn patched(files: &BTreeMap<String, String>, name: &str) -> Outcome<bool> {
-    let root = parse(&files[ROOT])?;
+pub fn patched(info: &Workspace, name: &str) -> Outcome<bool> {
+    let root = parse(&info.files[ROOT])?;
     let sources = root.get("patch").and_then(Item::as_table_like);
     let named = sources
         .into_iter()
@@ -327,10 +330,9 @@ pub fn patched(files: &BTreeMap<String, String>, name: &str) -> Outcome<bool> {
         .any(|(key, entry)| {
             key == name || entry.get("package").and_then(Item::as_str) == Some(name)
         });
-    let Some(lock) = files.get(LOCK) else {
+    let Some(lock) = info.lockfile()? else {
         return Ok(named);
     };
-    let lock = parse(lock)?;
     let unused = lock.get("patch").and_then(|patch| patch.get("unused"));
     let unused = unused.and_then(Item::as_array_of_tables);
     Ok(named
@@ -338,6 +340,22 @@ pub fn patched(files: &BTreeMap<String, String>, name: &str) -> Outcome<bool> {
             let mut names = unused.iter().filter_map(|p| p.get("name")?.as_str());
             names.any(|unused| unused == name)
         }))
+}
+
+/// Cargo.lock of these files, parsed on first use. An unreadable one is not kept,
+/// so it fails only where it is needed.
+fn parsed_once<'a>(
+    kept: &'a OnceCell<DocumentMut>,
+    files: &BTreeMap<String, String>,
+) -> Outcome<Option<&'a DocumentMut>> {
+    let Some(text) = files.get(LOCK) else {
+        return Ok(None);
+    };
+    if let Some(lock) = kept.get() {
+        return Ok(Some(lock));
+    }
+    let lock = parse(text)?;
+    Ok(Some(kept.get_or_init(|| lock)))
 }
 
 fn package_authors(packages: &[Package]) -> BTreeMap<String, Vec<String>> {
@@ -408,8 +426,8 @@ impl Workspace {
     }
 
     /// Cargo.lock as it was loaded, when there is one.
-    pub fn lockfile(&self) -> Outcome<Option<DocumentMut>> {
-        self.files.get(LOCK).map(|text| parse(text)).transpose()
+    pub fn lockfile(&self) -> Outcome<Option<&DocumentMut>> {
+        parsed_once(&self.lock, &self.files)
     }
 
     /// Whether a crate outside the workspace depends on one of these versions.
@@ -455,6 +473,7 @@ impl Workspace {
             files.insert(LOCK.into(), disk_text(project, LOCK)?);
         }
         // Read only when the graph gives a crates.io entry no version.
+        let lock = OnceCell::new();
         let mut locked = None;
         let mut members = BTreeMap::new();
         let mut member_versions = BTreeMap::new();
@@ -495,10 +514,10 @@ impl Workspace {
                 }
                 if registry
                     && versions.is_empty()
-                    && let Some(lock) = files.get(LOCK)
+                    && let Some(lock) = parsed_once(&lock, &files)?
                 {
                     if locked.is_none() {
-                        locked = Some(locked_versions(&parse(lock)?)?);
+                        locked = Some(locked_versions(lock)?);
                     }
                     let key = (p.name.clone(), p.version.clone(), d.name.clone());
                     if let Some(found) = locked.as_ref().and_then(|locked| locked.get(&key)) {
@@ -560,6 +579,7 @@ impl Workspace {
             transitive,
             authors: package_authors(&meta.packages),
             files,
+            lock,
             root: project_root,
             resolved: !nodes.is_empty(),
             has_workspace: manifest.contains_key("workspace"),

@@ -328,7 +328,7 @@ fn affected<'a>(info: &'a Workspace, name: &str, change: &Change) -> Outcome<Oth
     let left = change.versions_left();
     let reached = |v: &semver::Version| same_line(v, &new) || left.contains(v);
     let locked = match info.lockfile()? {
-        Some(lock) => locked(&lock, name),
+        Some(lock) => locked(lock, name),
         None => vec![],
     };
     let mut others = vec![];
@@ -536,7 +536,7 @@ pub fn preview(project: &host::Project, msg: Value, sequence: u64) -> Outcome<(P
         let (name, lock) = (&plan.name, info.lockfile()?);
         output.push(format!("$ cargo update -p {name} --precise {version}"));
         for old in change.versions_left() {
-            let spec = package_spec(lock.as_ref(), name, &old.to_string());
+            let spec = package_spec(lock, name, &old.to_string());
             output.push(format!("$ cargo update -p {spec} --precise {version}"));
         }
     }
@@ -597,7 +597,7 @@ impl Plan {
                 .get(spec)
                 .ok_or("Dependencies changed. Refresh and preview again.")?;
             if seen.insert(spec) {
-                let spec = package_spec(lock.as_ref(), &d.name, &d.version);
+                let spec = package_spec(lock, &d.name, &d.version);
                 cmd.extend(words(&["-p", &spec]));
             }
         }
@@ -945,10 +945,10 @@ impl Plan {
             return Ok(());
         };
         let not_newer = |v: &semver::Version| v.cmp_precedence(&new) != Ordering::Greater;
-        let mut held = locked(&lock, &self.name);
+        let mut held = locked(lock, &self.name);
         held.retain(|v| same_line(v, &new));
         let patch = match change {
-            Change::Installs { .. } | Change::Expects { .. } => patched(&info.files, &self.name)?,
+            Change::Installs { .. } | Change::Expects { .. } => patched(info, &self.name)?,
             // Cargo resolves no new version for these.
             Change::Declares { .. } | Change::Stays { .. } | Change::CargoPicks => false,
         };
@@ -1039,7 +1039,7 @@ impl Plan {
         }
         if let (Change::Installs { .. }, Some(new), Some(lock)) = (change, &new, info.lockfile()?) {
             let left = change.versions_left();
-            let mut old = locked(&lock, name);
+            let mut old = locked(lock, name);
             old.retain(|v| {
                 left.contains(v) || same_line(v, new) && v.cmp_precedence(new) != Ordering::Equal
             });
@@ -1084,7 +1084,7 @@ impl Plan {
         adds: Vec<Add>,
     ) -> Outcome<()> {
         if rewritten.is_none() && adds.is_empty() {
-            let spec = package_spec(info.lockfile()?.as_ref(), &d.name, &d.version);
+            let spec = package_spec(info.lockfile()?, &d.name, &d.version);
             self.commands.push(precise(&spec, version));
             return Ok(());
         }
@@ -1181,7 +1181,7 @@ impl Plan {
             let spec = if from.is_empty() || from.contains(',') {
                 r.name.clone()
             } else {
-                package_spec(lock.as_ref(), &r.name, from)
+                package_spec(lock, &r.name, from)
             };
             self.commands.push(precise(&spec, version));
         }
