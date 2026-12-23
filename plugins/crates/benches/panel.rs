@@ -285,6 +285,26 @@ fn preview_with_another_pin(c: &mut Criterion) {
     });
 }
 
+/// The root does not declare the crate, and the member has no entry yet.
+fn preview_an_install_for_a_new_member(c: &mut Criterion) {
+    let project = pinned();
+    let message = json!({"op":"preview","action":"add","name":"pinned","version":"1.0.0",
+        "members":["member02"],"kind":"normal"});
+    c.bench_function("preview an install for a new member", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                let commands = reply["preview"].as_str().unwrap();
+                let add = "cargo add pinned@=1.0.0 --default-features -p member02";
+                assert!(commands.contains(add), "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// The workspace shares the crate and one member pins it, so both change.
 fn preview_workspace_update_with_another_pin(c: &mut Criterion) {
     let mut project = project();
@@ -685,6 +705,7 @@ criterion_group!(
     preview_removal,
     preview_update,
     preview_with_another_pin,
+    preview_an_install_for_a_new_member,
     preview_workspace_update_with_another_pin,
     preview_own_and_inherited,
     preview_beside_a_patch,
