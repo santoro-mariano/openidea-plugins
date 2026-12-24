@@ -426,6 +426,34 @@ test("a breaking update is marked on the row", () => {
   assert.match(breaking["aria-label"], /breaking version/);
 });
 
+test("a row of several entries is breaking when one of them is", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "";
+  const badge = (fields) => {
+    const row = { name: "time", latest: "2.1.0", ...fields };
+    const item = ctx.group("Installed", [row], "").children[1];
+    return item.children.find((node) => node.textContent === "↑ 2.1.0");
+  };
+  for (const [versions, breaking] of [
+    [["2.0.0", "2.0.0"], false],
+    [["2.0.0", "1.0.0", "2.0.0"], true],
+    [["2.0.0", "2.0.0, 1.0.0"], true],
+    [["2.0.0", "", undefined], false],
+    [["", "1.0.0"], true],
+  ]) {
+    const refs = versions.map((version) => ({ name: "time", version }));
+    const { className, title } = badge({ refs });
+    assert.equal(className, breaking ? "new breaking" : "new", versions.join());
+    assert.equal(
+      title,
+      breaking ? "Breaking update available" : "Update available",
+    );
+  }
+  // Only the entries of the members count.
+  const transitive = badge({ version: "1.0.0", parents: ["app"] });
+  assert.equal(transitive.className, "new");
+});
+
 test("an inherited update past the requirement previews the workspace change", () => {
   const { ctx, $, reply, change, ops, sent } = oneClick();
   $("scope").value = "app";

@@ -14,7 +14,9 @@ function dependencyRow(item, row, metadata) {
     badge.className = "new";
     badge.textContent = "↑ " + row.latest;
     badge.title = "Update available";
-    if (row.refs?.some((ref) => isBreaking(ref.version, row.latest))) {
+    // Most members share a version, so each one is checked once.
+    const installed = [...installedVersions({ refs: row.refs })];
+    if (installed.some((version) => isBreaking(version, row.latest))) {
       badge.className = "new breaking";
       badge.title = "Breaking update available";
     }
