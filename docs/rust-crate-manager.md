@@ -238,9 +238,9 @@ The plugin cannot tell that edit from Cargo's own and overwrites it.
 ## Undo a change
 
 After a change applies, **Undo** appears in the footer. It writes the earlier
-text back to the manifests and Cargo.lock that the change touched, without
-running Cargo. It covers only the last change that applied, and works once. A
-failed change does not replace it.
+text back to the manifests and Cargo.lock that the change touched. Cargo only
+reads the workspace for this and changes none of its files. It covers only the
+last change that applied, and works once. A failed change does not replace it.
 
 Undo is refused, and writes nothing, if one of those files or Cargo.lock has
 changed since or has unsaved edits.
