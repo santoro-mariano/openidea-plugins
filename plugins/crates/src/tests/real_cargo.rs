@@ -123,11 +123,20 @@ fn write_package(dir: &Path, name: &str, version: &str) {
     .unwrap();
 }
 
+/// The address of a folder for Cargo. It has three slashes before a drive too.
+fn file_url(folder: &str) -> String {
+    let folder = workspace::normalize(folder);
+    format!("file:///{}", folder.trim_start_matches('/'))
+}
+
 /// A Git repository with one branch for each version of `sample`. Its commits
 /// are signed with a key made here, whatever the user's Git configuration says.
+/// Git reads a backslash in its configuration as an escape, so the paths are text
+/// with `/` on every system.
 fn repository(dir: &Path, branches: &[(&str, &str)]) -> String {
-    let folder = dir.join("repository");
-    let (config, key) = (dir.join("gitconfig"), dir.join("key"));
+    let dir = dir.to_str().unwrap();
+    let folder = format!("{dir}/repository");
+    let (config, key) = (format!("{dir}/gitconfig"), format!("{dir}/key"));
     let run = |program: &str, args: &[&str]| {
         let out = Command::new(program)
             .args(args)
@@ -140,21 +149,20 @@ fn repository(dir: &Path, branches: &[(&str, &str)]) -> String {
         assert!(out.status.success(), "{program} {args:?} {stderr}");
     };
     fs::create_dir_all(&folder).unwrap();
-    let path = key.to_str().unwrap();
-    run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", path]);
+    run("ssh-keygen", &["-q", "-t", "ed25519", "-N", "", "-f", &key]);
     fs::write(
         &config,
-        format!("[user]\n\tname = Test\n\temail = test@example.org\n\tsigningkey = \"{path}\"\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"),
+        format!("[user]\n\tname = Test\n\temail = test@example.org\n\tsigningkey = \"{key}\"\n[gpg]\n\tformat = ssh\n[commit]\n\tgpgsign = true\n"),
     )
     .unwrap();
     run("git", &["init", "-q", "-b", "first"]);
     for (branch, version) in branches {
         run("git", &["checkout", "-q", "-B", branch]);
-        write_sample(&folder, version);
+        write_sample(Path::new(&folder), version);
         run("git", &["add", "."]);
         run("git", &["commit", "-q", "-m", version]);
     }
-    format!("file://{}", folder.display())
+    file_url(&folder)
 }
 
 impl Setup {
@@ -173,6 +181,8 @@ impl Setup {
         }
         .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
+        // Windows puts `\\?\` before such a path, and Git cannot read it.
+        let dir = PathBuf::from(workspace::normalize(dir.to_str().unwrap()));
         let mut capabilities = vec!["project.read", "process:cargo"];
         if self.write {
             capabilities.push("project.write");
@@ -510,6 +520,16 @@ fn error(result: &Value) -> &str {
     result["error"]
         .as_str()
         .unwrap_or_else(|| panic!("no error in {result}"))
+}
+
+#[test]
+fn a_folder_has_the_same_form_of_address_on_every_system() {
+    for (folder, url) in [
+        ("/a b/repository", "file:///a b/repository"),
+        (r"\\?\D:\a b\repository", "file:///D:/a b/repository"),
+    ] {
+        assert_eq!(file_url(folder), url);
+    }
 }
 
 #[test]
