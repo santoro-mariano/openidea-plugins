@@ -123,9 +123,16 @@ fn write_package(dir: &Path, name: &str, version: &str) {
     .unwrap();
 }
 
+/// A folder without the `\\?\` of Windows and with `/`. The fixtures write to it,
+/// so it does not use the plugin's own code.
+fn plain(folder: &str) -> String {
+    let folder = folder.strip_prefix(r"\\?\").unwrap_or(folder);
+    folder.replace('\\', "/")
+}
+
 /// The address of a folder for Cargo. It has three slashes before a drive too.
 fn file_url(folder: &str) -> String {
-    let folder = workspace::normalize(folder);
+    let folder = plain(folder);
     format!("file:///{}", folder.trim_start_matches('/'))
 }
 
@@ -182,7 +189,8 @@ impl Setup {
         .unwrap();
         let dir = tmp.path().canonicalize().unwrap();
         // Windows puts `\\?\` before such a path, and Git cannot read it.
-        let dir = PathBuf::from(workspace::normalize(dir.to_str().unwrap()));
+        let dir = PathBuf::from(plain(dir.to_str().unwrap()));
+        assert!(dir.is_absolute(), "{}", dir.display());
         let mut capabilities = vec!["project.read", "process:cargo"];
         if self.write {
             capabilities.push("project.write");
