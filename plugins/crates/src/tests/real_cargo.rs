@@ -3168,8 +3168,16 @@ impl Beside {
         if !self.summary.is_empty() {
             assert_eq!(summary, self.summary, "{case}");
         }
+        let previewed = f.host.process_runs();
         let result = apply(&f.host, &mut f.panel, &plan).unwrap();
         let commands = f.commands();
+        // Cargo tries the first command for the preview, unless the change edits
+        // files itself or the review says that Cargo may refuse to move the crate.
+        let trial = format!("{} --dry-run", commands[0]);
+        let tried = previewed.iter().any(|run| run.args.join(" ") == trial);
+        let edits = !plan["files"].as_object().unwrap().is_empty();
+        let refusal = !self.first.is_empty() && !self.stays.is_empty();
+        assert_eq!(tried, !edits && !refusal, "{case}: {commands:?}");
         let first = format!("update -p sample@{} --precise", self.first);
         let moved_first = commands[0].starts_with("update ");
         assert_eq!(moved_first, !self.first.is_empty(), "{case}: {commands:?}");
@@ -3208,6 +3216,19 @@ fn real_cargo_moves_the_crate_first_beside_a_fork_that_fits() {
         }
         .check(false);
     }
+    // The pin of another crate has the version that `sample` leaves.
+    Beside {
+        quick: true,
+        first: "1.0.0",
+        locked: &["1.1.0", "1.1.0"],
+        ..beside(
+            "a pin of another crate",
+            ["", own, "sample = '1.0'\nearly = '=1.0.0'\n", FORK],
+            "1.1.0",
+            upgrade(&["a"]),
+        )
+    }
+    .check(false);
     Beside {
         first: "1.0.0",
         locked: &["1.1.0", "1.2.0"],

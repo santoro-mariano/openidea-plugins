@@ -122,7 +122,11 @@ fn undo_puts_back_what_it_wrote_when_a_write_fails() {
     // An open editor makes the second file's write fail.
     let text = read(&h, "a/Cargo.toml");
     h.open_editor("a/Cargo.toml", "toml", &text, &[]);
-    refused(&h, &mut p, "Could not undo a/Cargo.toml.");
+    refused(
+        &h,
+        &mut p,
+        "Could not undo a/Cargo.toml. a/Cargo.toml: the editor has unsaved changes",
+    );
 }
 
 /// What the workspace reply says about the button.
@@ -224,6 +228,42 @@ fn undo_is_not_offered_when_nothing_can_be_undone() {
         reason.starts_with("Undo is not offered: it could not be saved."),
         "{reason}"
     );
+}
+
+/// The comment goes away with the entry, so each letter is in the record once.
+#[test]
+fn undo_is_offered_up_to_exactly_the_limit() {
+    let changed = |letters: usize| {
+        let h = fixture();
+        let line = format!("sample='1' # {}\r\n", "x".repeat(letters));
+        h.add_file(ROOT, &ROOT_TEXT.replace("sample='1'\r\n", &line));
+        let mut p = Panel::default();
+        let before = files(&h);
+        let plan = preview(&h, &mut p, remove()).unwrap();
+        let reply = apply(&h, &mut p, &plan).unwrap();
+        assert!(reply["error"].is_null(), "{}", reply["error"]);
+        (h, p, before, reply["undo"].clone())
+    };
+    let size = || host::fs::read_file(&record_path()).unwrap().len();
+    let limit = 4 * 1024 * 1024;
+    let first = changed(0);
+    let letters = limit - size();
+    drop(first);
+
+    let (h, mut p, before, reason) = changed(letters);
+    assert_eq!(reason, "");
+    assert_eq!(size(), limit);
+    assert!(can_undo(&h, &mut p), "a record of {limit} bytes");
+    undo(&h, &mut p).unwrap();
+    assert!(files(&h) == before);
+    drop(h);
+
+    let (h, mut p, _, reason) = changed(letters + 1);
+    assert_eq!(
+        reason,
+        "Undo is not offered: the files are larger than 4 MiB."
+    );
+    assert!(!can_undo(&h, &mut p));
 }
 
 #[test]

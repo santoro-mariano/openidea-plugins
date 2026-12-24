@@ -588,7 +588,16 @@ fn blocking_operations_use_background_budget() {
     let mut p = Panel::default();
     call(&h, &mut p, json!({"op":"workspace"})).unwrap();
     assert!(call(&h, &mut p, json!({"op":"search","query":"sample"})).is_err());
-    assert_eq!(h.tasks().len(), 2);
+    preview(&h, &mut p, remove()).unwrap();
+    let titles: Vec<_> = h.tasks().iter().map(|t| t.title.clone()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Read Cargo workspace",
+            "Search crates.io",
+            "Preview Cargo changes"
+        ]
+    );
     assert!(h.tasks().iter().all(|t| t.ended));
 }
 #[test]

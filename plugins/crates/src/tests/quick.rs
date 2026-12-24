@@ -491,6 +491,7 @@ fn a_requirement_admits_one_line_or_more() {
         ("<=0.0.3", "0.0.3", false),
         ("<=0.3", "0.3.0", false),
         (">=1.0.0-rc.1, <2", "1.0.0", false),
+        ("1.0.0-rc.1", "1.0.0", true),
         ("one", "1.0.0", false),
         ("^1", "2.0.0", false),
         ("^1", "3.0.0", false),
@@ -1313,12 +1314,14 @@ fn an_install_can_come_from_a_patch() {
 }
 
 /// `a` lists 1.1.0 from Git and 2.1.0 from crates.io. The first is a patch,
-/// unless `a` names a Git source itself.
+/// unless `a` names a Git source itself. What `a` requires of another crate says
+/// nothing about them.
 #[test]
 fn a_git_entry_of_the_member_is_not_its_patch() {
     let git = "git+https://example.org/sample";
     let inherited = json!({"name":"sample","source":REG,"req":">=1, <3","features":[],"optional":false,"uses_default_features":true});
     let own = json!({"name":"sample","rename":"own","kind":"dev","source":git,"req":"*","features":[],"optional":false,"uses_default_features":true});
+    let another = json!({"name":"early","source":REG,"req":">=1","features":[],"optional":false,"uses_default_features":true});
     for (owner, kept) in [("a", true), ("b", false)] {
         let h = World {
             root: ">=1, <3",
@@ -1329,7 +1332,7 @@ fn a_git_entry_of_the_member_is_not_its_patch() {
         let packages = ["a", "b"].map(|name| {
             let mut dependencies = vec![];
             if name == "a" {
-                dependencies.push(inherited.clone());
+                dependencies.extend([inherited.clone(), another.clone()]);
             }
             if name == owner {
                 dependencies.push(own.clone());
@@ -1559,4 +1562,153 @@ fn a_workspace_update_over_several_installed_versions_names_them() {
         preview(&h, &mut Panel::default(), shared("3.0.0")).unwrap_err(),
         "sample has several installed versions in this workspace (1.0.0, 2.0.0), so there is no single one to update. Narrow its requirement in the root Cargo.toml until one remains, then try again."
     );
+}
+
+#[test]
+fn a_workspace_update_needs_an_installed_version() {
+    let h = World {
+        root: "1",
+        ..World::default()
+    }
+    .build();
+    assert_eq!(
+        preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap_err(),
+        "Choose a new declaration or a resolved workspace update."
+    );
+}
+
+/// The root manifest declares the crate twice, and only one is asked for.
+#[test]
+fn a_workspace_update_finds_the_declaration_by_its_key() {
+    let h = World {
+        root: "1",
+        a: Some((SHARED, &["1.0.0"])),
+        ..World::default()
+    }
+    .build();
+    let other = "other = { package = 'sample', version = '2' }\nsample = ";
+    h.add_file(ROOT, &read(&h, ROOT).replace("sample = ", other));
+    let plan = preview(&h, &mut Panel::default(), shared("1.1.0")).unwrap();
+    assert_eq!(plan["summary"], "Update Cargo.lock for a.");
+    assert_eq!(
+        plan["preview"],
+        "$ cargo update -p sample@1.0.0 --precise 1.1.0\nok"
+    );
+}
+
+/// Without one installed version, Cargo gets the crate's name alone.
+#[test]
+fn an_update_names_a_version_only_when_there_is_one() {
+    for (installed, spec) in [
+        (&["1.0.0"][..], "sample@1.0.0"),
+        (&[], "sample"),
+        (&["1.0.0", "1.1.0"], "sample"),
+    ] {
+        let h = World {
+            root: "1",
+            a: Some((SHARED, installed)),
+            ..World::default()
+        }
+        .build();
+        let msg = change("update", &["a"], "1.2.0");
+        let plan = preview(&h, &mut Panel::default(), msg).unwrap();
+        assert_eq!(
+            plan["preview"],
+            format!("$ cargo update -p {spec} --precise 1.2.0\nok"),
+            "{installed:?}"
+        );
+    }
+}
+
+/// `b` has the new requirement already, so its command may write nothing.
+#[test]
+fn a_requirement_that_is_there_already_goes_first() {
+    for members in [["a", "b"], ["b", "a"]] {
+        let h = World {
+            a: Some(("1.0", &["1.1.0"])),
+            b: Some(("1.1.0", &["1.1.0"])),
+            ..World::default()
+        }
+        .build();
+        let msg = change("upgrade", &members, "1.1.0");
+        let plan = preview(&h, &mut Panel::default(), msg).unwrap();
+        assert_eq!(
+            plan["preview"],
+            "$ cargo add sample@1.1.0 -p b\nok\n$ cargo add sample@1.1.0 -p a\nok\n$ cargo update -p sample --precise 1.1.0",
+            "{members:?}"
+        );
+    }
+}
+
+/// An entry of `sample` for one target only.
+fn for_target() -> Value {
+    let mut entry = entry(None, "^1", REG);
+    entry["target"] = json!("cfg(unix)");
+    entry
+}
+
+#[test]
+fn a_renamed_or_target_entry_gets_no_new_feature_choice() {
+    for (entry, error) in [
+        (
+            entry(Some("other"), "^1", REG),
+            "Cannot replace a path, Git or renamed dependency",
+        ),
+        (
+            for_target(),
+            "Edit target-specific dependencies in Cargo.toml",
+        ),
+    ] {
+        let h = World::default().build();
+        members(&h, json!([entry]), json!([]));
+        let update = |features: Value, defaults: bool| {
+            let mut msg = change("update", &["a"], "1.1.0");
+            msg["features"] = features;
+            msg["defaults"] = json!(defaults);
+            preview(&h, &mut Panel::default(), msg)
+        };
+        // The version alone needs no change of the entry.
+        let plan = update(json!([]), true).unwrap();
+        assert_eq!(
+            plan["preview"],
+            "$ cargo update -p sample --precise 1.1.0\nok"
+        );
+        for (case, plan) in [
+            ("a feature", update(json!(["std"]), true)),
+            ("no default features", update(json!([]), false)),
+        ] {
+            assert_eq!(plan.expect_err(case), error, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_removal_needs_one_entry_for_every_target() {
+    let own = || entry(None, "^1", REG);
+    for (case, entries, removes) in [
+        ("one", json!([own()]), true),
+        (
+            "two names",
+            json!([own(), entry(Some("other"), "^1", REG)]),
+            false,
+        ),
+        ("one target", json!([for_target()]), false),
+    ] {
+        let h = World::default().build();
+        members(&h, entries, json!([]));
+        let plan = preview(&h, &mut Panel::default(), change("remove", &["a"], ""));
+        if removes {
+            assert_eq!(
+                plan.unwrap()["preview"],
+                "$ cargo remove sample -p a\nok",
+                "{case}"
+            );
+        } else {
+            assert_eq!(
+                plan.expect_err(case),
+                "Edit target-specific dependencies in Cargo.toml",
+                "{case}"
+            );
+        }
+    }
 }
