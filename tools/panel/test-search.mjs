@@ -410,6 +410,57 @@ test("Undo restores, and a reason replaces the button", () => {
   assert.equal(ops().at(-1), "workspace");
 });
 
+test("Undo clicked during a change does not undo that change", () => {
+  const workspace = { members: {}, deps: [], canUndo: true };
+  const done = { diff: "d", error: null, moves: "", undo: "" };
+  for (const quick of [true, false])
+    for (const clicked of ["preview", "apply"]) {
+      const { ctx, $, reply, change, ops } = oneClick();
+      const what = `quick: ${quick}, clicked during ${clicked}`;
+      const reload = () => {
+        for (const [op, answer] of [
+          ["workspace", workspace],
+          ["updates", { updates: [] }],
+          ["search", { results: [] }],
+        ]) {
+          assert.equal(ops().at(-1), op, what);
+          reply(answer);
+        }
+      };
+      const click = (op) => {
+        assert.equal(ops().at(-1), op, what);
+        if (op === clicked) $("undo").onclick();
+      };
+      change();
+      reply({ preview: "diff", token: "a", quick: true });
+      reply(done);
+      reload();
+      assert.equal($("undo").hidden, false, what);
+      const before = ops().length;
+
+      change({}, "1.2.0");
+      click("preview");
+      reply({ preview: "diff", token: "b", quick });
+      if (!quick) ctx.reviewMessage("review:apply:b");
+      click("apply");
+      reply(done);
+      reload();
+      assert.equal($("undo").hidden, false, what);
+      assert.deepEqual(
+        ops().slice(before),
+        [
+          "preview",
+          ...(quick ? [] : ["review:open"]),
+          "apply",
+          "workspace",
+          "updates",
+          "search",
+        ],
+        what,
+      );
+    }
+});
+
 test("a breaking update is marked on the row", () => {
   const { ctx, $ } = renderPanel();
   $("scope").value = "app";
