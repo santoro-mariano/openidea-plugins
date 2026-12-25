@@ -228,8 +228,8 @@ message names what it could not put back:
 
 - A file you edited by hand while the change ran, if Cargo was not writing it.
   Your edit stays.
-- A file it cannot write, for example without `project.write`, or one that has
-  unsaved edits in the editor.
+- A file it cannot read or write, for example without `project.write`, or one
+  that has unsaved edits in the editor.
 - A Cargo.lock that did not exist before. It stays.
 
 Do not edit Cargo.lock, or a manifest Cargo is writing, while a change runs.

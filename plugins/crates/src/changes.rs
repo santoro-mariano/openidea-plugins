@@ -1514,7 +1514,7 @@ impl Plan {
         // also one of the check at the end, and a manifest once a command that
         // names it has.
         let mut cargos = BTreeSet::new();
-        let result: Outcome<()> = (|| {
+        let result: Outcome<Files> = (|| {
             for (path, content) in &self.edits {
                 replace(project, path, &self.before[path], content)?;
                 written.insert(path);
@@ -1535,16 +1535,19 @@ impl Plan {
                     Err(failure) => return Err(failure.into()),
                 }
             }
-            self.settle(project, task, &mut cargos, &mut output)
+            self.settle(project, task, &mut cargos, &mut output)?;
+            self.snapshot(project)
         })();
-        let mut error = result.err();
-        if let Some(reason) = &mut error {
-            for problem in self.restore(project, &written, &cargos, task) {
-                reason.push('\n');
-                reason.push_str(&problem);
+        let (after, error) = match result {
+            Ok(after) => (Ok(after), None),
+            Err(mut reason) => {
+                for problem in self.restore(project, &written, &cargos, task) {
+                    reason.push('\n');
+                    reason.push_str(&problem);
+                }
+                (self.snapshot(project), Some(reason))
             }
-        }
-        let after = self.snapshot(project);
+        };
         let unchanged = after.as_ref() == Ok(&self.before);
         // Why Undo is not offered, empty when it is.
         let undo = match &after {
@@ -1555,10 +1558,7 @@ impl Plan {
         };
         let mut changes = match after {
             Ok(after) => diff(&self.before, &after),
-            Err(e) => {
-                error = Some(error.map_or(e.clone(), |reason| format!("{reason}\n{e}")));
-                String::new()
-            }
+            Err(e) => format!("Cannot show what changed. {e}"),
         };
         if unchanged && error.is_some() {
             changes = "Every file is as it was before the change.".into();

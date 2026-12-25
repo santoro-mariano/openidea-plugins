@@ -3943,3 +3943,29 @@ fn real_cargo_a_failed_add_counts_unless_it_wrote_its_requirement() {
         assert_eq!(f.files(), before, "{case}");
     }
 }
+
+#[test]
+fn real_cargo_an_unreadable_file_at_the_end_restores_the_others() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n",
+        b: "sample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    let saved = |f: &Fixture| ["a/Cargo.toml", LOCK].map(|path| disk(&f.host, path));
+    let before = saved(&f);
+    f.after(|host, args| {
+        if args[0] == "add" && changes_files(args) {
+            host.add_file_bytes("b/Cargo.toml", b"\xff");
+        }
+    });
+    let result = f.change(member("upgrade", &["a"], "2.1.0"));
+    let reason = error(&result);
+    assert!(reason.starts_with("Cannot read b/Cargo.toml."), "{result}");
+    assert_eq!(saved(&f), before, "{result}");
+    assert_eq!(
+        result["diff"],
+        format!("Cannot show what changed. {reason}")
+    );
+    assert_eq!(result["undo"], "Undo is not offered: the change failed.");
+}
