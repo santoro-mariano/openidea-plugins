@@ -20,9 +20,9 @@ pub struct Plan {
     /// The manifests each `cargo add` or `cargo remove` may write, by its place in
     /// `commands`. Neither the restore nor Undo covers one that is missing here.
     writes: BTreeMap<usize, Vec<String>>,
-    /// The section kind and the requirement that a `cargo add` newly gives an
-    /// entry, by its place in `commands`.
-    asked: BTreeMap<usize, (String, String)>,
+    /// What each `cargo add` or `cargo remove` has to leave in its manifest, by its
+    /// place in `commands`.
+    asked: BTreeMap<usize, Asked>,
     /// Entries of one crate get a new requirement. Cargo may lock another version
     /// that it admits, and of several `cargo add` only the last has to resolve.
     requirements: bool,
@@ -159,18 +159,73 @@ impl Change {
         }
     }
 }
-/// A `cargo add` that gives one entry its new requirement.
-struct Add {
-    manifest: String,
-    cmd: Vec<String>,
-    kind: String,
-    requirement: String,
-    /// The entry has this requirement already, so the command may write nothing.
+/// Where a manifest has an entry: the table that holds the sections, the section
+/// and the key. The table is empty for the manifest's own sections.
+type Slot = (String, String, String);
+/// The parts of an entry that a change writes. As a wish, `None` asks for nothing.
+#[derive(Default, PartialEq)]
+struct Spec {
+    requirement: Option<String>,
+    shared: bool,
+    features: BTreeSet<String>,
+    defaults: Option<bool>,
+}
+impl Spec {
+    fn read(entry: &Item) -> Self {
+        let shared = inherits(entry);
+        let version = entry
+            .as_str()
+            .or_else(|| entry.get("version").and_then(Item::as_str));
+        let features = entry.get("features").and_then(Item::as_array);
+        let defaults = entry
+            .get("default-features")
+            .or_else(|| entry.get("default_features"));
+        Self {
+            requirement: version.map(Into::into),
+            shared,
+            features: features
+                .into_iter()
+                .flatten()
+                .filter_map(|f| f.as_str().map(Into::into))
+                .collect(),
+            // Without a choice of its own an inherited entry follows the declaration.
+            defaults: defaults
+                .and_then(Item::as_bool)
+                .or_else(|| (!shared).then_some(true)),
+        }
+    }
+    /// Whether an entry has what this one asks for. It may have more features.
+    fn is_met_by(&self, entry: &Self) -> bool {
+        self.requirement.as_ref().is_none_or(|asked| {
+            let has = entry.requirement.as_ref();
+            has.is_some_and(|has| has == asked || same_requirement(has, asked))
+        }) && self.shared == entry.shared
+            && self.features.is_subset(&entry.features)
+            && (self.defaults.is_none() || self.defaults == entry.defaults)
+    }
+}
+/// What one command has to leave in a manifest.
+struct Asked {
+    path: String,
+    slot: Slot,
+    /// `None` when the entry has to be gone.
+    spec: Option<Spec>,
+    /// The entry has the requirement already, so the command may write nothing.
     holds: bool,
+}
+/// A `cargo add` that gives one entry its new requirement or choices.
+struct Add {
+    cmd: Vec<String>,
+    asked: Asked,
 }
 impl Add {
     /// Writes the requested version and choices to an own entry, or adds one.
-    fn choices(info: &Workspace, r: &Request, member: &str, d: Option<&Dependency>) -> Self {
+    fn choices(
+        info: &Workspace,
+        r: &Request,
+        member: &str,
+        d: Option<&Dependency>,
+    ) -> Outcome<Self> {
         let requirement = r.requirement(d);
         let mut cmd = words(&["add"]);
         cmd.push(if r.version.is_empty() {
@@ -199,28 +254,36 @@ impl Add {
             cmd.push(format!("--{}", r.kind));
         }
         cmd.extend(words(&["-p", member]));
-        Self {
-            manifest: info.members[member].clone(),
-            cmd,
-            kind: r.kind.clone(),
+        let asked = Asked {
+            path: info.members[member].clone(),
+            slot: own_slot(&r.kind, &r.name)?,
             holds: d.is_some_and(|d| same_requirement(&d.req, &requirement)),
-            requirement,
-        }
+            spec: Some(Spec {
+                requirement: (!r.version.is_empty()).then_some(requirement),
+                features: r.features.iter().cloned().collect(),
+                defaults,
+                ..Spec::default()
+            }),
+        };
+        Ok(Self { cmd, asked })
     }
     /// Writes `requirement` to the entry and keeps the rest of it.
-    fn requirement(info: &Workspace, d: &Dependency, requirement: &str) -> Self {
+    fn requirement(info: &Workspace, d: &Dependency, requirement: &str) -> Outcome<Self> {
         let mut cmd = words(&["add", &format!("{}@{requirement}", d.name)]);
         if d.kind != "normal" {
             cmd.push(format!("--{}", d.kind));
         }
         cmd.extend(words(&["-p", &d.member]));
-        Self {
-            manifest: info.members[&d.member].clone(),
-            cmd,
-            kind: d.kind.clone(),
-            requirement: requirement.into(),
+        let asked = Asked {
+            path: info.members[&d.member].clone(),
+            slot: own_slot(&d.kind, &d.name)?,
+            spec: Some(Spec {
+                requirement: Some(requirement.into()),
+                ..Spec::default()
+            }),
             holds: false,
-        }
+        };
+        Ok(Self { cmd, asked })
     }
 }
 /// An entry of the crate, with the requirement it has after the change.
@@ -577,17 +640,17 @@ fn own_source(info: &Workspace, members: &[String], name: &str, kind: &str) -> O
 /// Gives the new version to each member's own entry that blocks it on the new
 /// version's line. The others stay: another file has to change, or the new
 /// requirement could take the entry to another major version.
-fn take_along(info: &Workspace, version: &str, others: &mut Others) -> Vec<Add> {
+fn take_along(info: &Workspace, version: &str, others: &mut Others) -> Outcome<Vec<Add>> {
     let mut adds = vec![];
     for (d, fate) in others {
         let own = !d.shared && d.target.is_none() && d.key == d.name;
         if own && *fate == (Fate::Blocks { on_line: true }) {
             let requirement = format!("{}{version}", operator(&d.req));
-            adds.push(Add::requirement(info, d, &requirement));
+            adds.push(Add::requirement(info, d, &requirement)?);
             *fate = Fate::Updates(requirement);
         }
     }
-    adds
+    Ok(adds)
 }
 
 /// A member change that only the workspace declaration can make.
@@ -952,7 +1015,7 @@ impl Plan {
                         gains: vec![],
                     };
                     self.record(info, change, review)?;
-                    let adds = take_along(info, version, &mut review.others);
+                    let adds = take_along(info, version, &mut review.others)?;
                     self.make_way(info, &review.others)?;
                     self.shared_update(info, d, version, rewritten, adds)?;
                 }
@@ -1077,11 +1140,17 @@ impl Plan {
                 cmd.push(format!("--{}", r.kind));
             }
             cmd.extend(words(&["-p", member]));
+            let place = self.commands.len();
+            let path = &info.members[member];
             // Cargo also drops a root declaration that no member inherits any more.
-            self.writes.insert(
-                self.commands.len(),
-                vec![info.members[member].clone(), ROOT.into()],
-            );
+            self.writes.insert(place, vec![path.clone(), ROOT.into()]);
+            let gone = Asked {
+                path: path.clone(),
+                slot: own_slot(&dep.kind, &dep.key)?,
+                spec: None,
+                holds: false,
+            };
+            self.asked.insert(place, gone);
             self.commands.push(cmd);
         }
         review.title = format!("Remove {name}?");
@@ -1347,7 +1416,7 @@ impl Plan {
                 if dep.shared {
                     self.choose_features(info, r, dep)?;
                 } else if dep.target.is_none() && dep.key == dep.name {
-                    adds.push(Add::choices(info, r, member, Some(dep)));
+                    adds.push(Add::choices(info, r, member, Some(dep))?);
                     entry.rewritten = (!version.is_empty()).then(|| r.requirement(Some(dep)));
                     entries.push(entry);
                     continue;
@@ -1376,7 +1445,7 @@ impl Plan {
                     ));
                 }
                 gains.push(member.clone());
-                adds.push(Add::choices(info, r, member, None));
+                adds.push(Add::choices(info, r, member, None)?);
             }
         }
         let change = if !version.is_empty() {
@@ -1394,7 +1463,7 @@ impl Plan {
             self.add_all(adds);
             return Ok(());
         }
-        adds.extend(take_along(info, version, &mut review.others));
+        adds.extend(take_along(info, version, &mut review.others)?);
         self.make_way(info, &review.others)?;
         if !adds.is_empty() {
             self.add_all(adds);
@@ -1462,15 +1531,12 @@ impl Plan {
     }
     /// Queues the commands. One that may write nothing runs first, while the old
     /// requirements still resolve: after another it could fail and prove nothing.
-    /// It is not in `asked`, since its requirement is no sign that it ran.
     fn add_all(&mut self, mut adds: Vec<Add>) {
-        adds.sort_by_key(|add| !add.holds);
+        adds.sort_by_key(|add| !add.asked.holds);
         for add in adds {
             let place = self.commands.len();
-            self.writes.insert(place, vec![add.manifest]);
-            if !add.holds {
-                self.asked.insert(place, (add.kind, add.requirement));
-            }
+            self.writes.insert(place, vec![add.asked.path.clone()]);
+            self.asked.insert(place, add.asked);
             self.commands.push(add.cmd);
         }
     }
@@ -1537,7 +1603,9 @@ impl Plan {
                 }
             }
             self.settle(project, task, &mut cargos, &mut output)?;
-            self.snapshot(project)
+            let after = self.snapshot(project)?;
+            self.check(&after)?;
+            Ok(after)
         })();
         let (after, error) = match result {
             Ok(after) => (Ok(after), None),
@@ -1663,10 +1731,16 @@ impl Plan {
         };
         found.contains(new) && (found.len() == 1 || !self.uses.iter().any(another))
     }
-    /// Makes sure that each manifest still has its new requirement, and that every
-    /// entry that was promised the chosen version has it.
-    /// Cargo may have locked another one that the requirement admits: that one is
-    /// moved once, when it is a version the review was about. Fails otherwise.
+    /// The entries that were promised the chosen version, with the change and that
+    /// version. `None` when there are none.
+    fn promised(&self) -> Option<(&Change, semver::Version, Vec<&Use>)> {
+        let change = self.change.as_ref()?;
+        let promised: Vec<_> = self.uses.iter().filter(|u| u.promised).collect();
+        (!promised.is_empty()).then_some((change, change.target()?, promised))
+    }
+    /// Moves the entries that were promised the chosen version to it. Cargo may have
+    /// locked another one that the requirement admits: that one is moved once, when
+    /// it is a version the review was about. `check` judges what is left.
     /// Adds the lockfile to `cargos` when it runs a command.
     fn settle(
         &self,
@@ -1675,21 +1749,12 @@ impl Plan {
         cargos: &mut BTreeSet<&str>,
         output: &mut String,
     ) -> Outcome<()> {
-        let Some((change, new)) = self.change.as_ref().and_then(|c| Some((c, c.target()?))) else {
+        let Some((change, new, promised)) = self.promised() else {
             return Ok(());
         };
-        // Cargo ended well, so another program wrote an older text after it.
-        let mut asked = self.asked.keys();
-        if let Some(path) = asked.find_map(|place| self.without_requirement(project, *place)) {
-            return Err(format!("{path} {CHANGED}"));
-        }
         let name = &self.name;
         let left = change.versions_left();
         let mut moved = BTreeSet::new();
-        let promised: Vec<_> = self.uses.iter().filter(|u| u.promised).collect();
-        if promised.is_empty() {
-            return Ok(());
-        }
         // Only a command that runs here changes it in the meantime.
         let read = || {
             let lock = parse(&disk_text(project, LOCK)?)?;
@@ -1709,51 +1774,85 @@ impl Plan {
                         && crates_io.contains(v)
                         && !moved.contains(*v)
                 });
-                if let Some(from) = from {
-                    let spec = package_spec(Some(&lock), name, &from.to_string());
-                    let cmd = precise(&spec, &new.to_string());
-                    cargos.insert(LOCK);
-                    output.push_str(&run(project, &cmd, task)?);
-                    moved.insert(from.clone());
-                    (versions, lock) = read()?;
-                    continue;
-                }
-                return Err(
-                    if !locked_anywhere(&lock, name)
-                        .iter()
-                        .any(|v| same_line(v, &new))
-                    {
-                        format!("Cargo locked no {name} version compatible with {new}.")
-                    } else if let [kept] = found.as_slice() {
-                        format!("Cargo kept {name} {kept} for {}, not {new}.", entry.member)
-                    } else {
-                        format!(
-                            "Cargo.lock does not show which {name} version {} uses.",
-                            entry.member
-                        )
-                    },
-                );
+                let Some(from) = from else {
+                    return Ok(());
+                };
+                let spec = package_spec(Some(&lock), name, &from.to_string());
+                let cmd = precise(&spec, &new.to_string());
+                cargos.insert(LOCK);
+                output.push_str(&run(project, &cmd, task)?);
+                moved.insert(from.clone());
+                (versions, lock) = read()?;
             }
         }
         Ok(())
     }
-    /// Whether a `cargo add` that failed did its work: its entry has the new
-    /// requirement, and a later one still has to change its own requirement of the
-    /// same crate. A changed file is no proof, since a hand edit changes it too.
+    /// Makes sure that the change is in the files the reply is about: what the
+    /// plugin wrote, what each command was asked for, and the chosen version for
+    /// every entry that was promised it. Commands that ended well prove none of it,
+    /// since another program can save an older text over theirs. A save after these
+    /// files were read is not seen.
+    fn check(&self, after: &Files) -> Outcome<()> {
+        let changed = |path: &str| format!("{path} {CHANGED}");
+        let read = |path: &str| {
+            let text = after.get(path).ok_or_else(|| changed(path))?;
+            specs(text).map_err(|_| changed(path))
+        };
+        for (path, text) in &self.edits {
+            let (old, new, now) = (specs(&self.before[path])?, specs(text)?, read(path)?);
+            let slots: BTreeSet<_> = old.keys().chain(new.keys()).collect();
+            let mut written = slots.into_iter().filter(|s| old.get(s) != new.get(s));
+            if !written.all(|slot| is_as_asked(&now, slot, new.get(slot))) {
+                return Err(changed(path));
+            }
+        }
+        for asked in self.asked.values() {
+            if !is_as_asked(&read(&asked.path)?, &asked.slot, asked.spec.as_ref()) {
+                return Err(changed(&asked.path));
+            }
+        }
+        let Some((_, new, promised)) = self.promised() else {
+            return Ok(());
+        };
+        let name = &self.name;
+        let lock = parse(after.get(LOCK).ok_or_else(|| changed(LOCK))?)?;
+        let versions = locked_versions(&lock)?;
+        for entry in promised {
+            let found = entry.found(name, &versions);
+            if self.has_version(entry, &found, &new) {
+                continue;
+            }
+            return Err(
+                if !locked_anywhere(&lock, name)
+                    .iter()
+                    .any(|v| same_line(v, &new))
+                {
+                    format!("Cargo locked no {name} version compatible with {new}.")
+                } else if let [kept] = found.as_slice() {
+                    format!("Cargo kept {name} {kept} for {}, not {new}.", entry.member)
+                } else {
+                    format!(
+                        "Cargo.lock does not show which {name} version {} uses.",
+                        entry.member
+                    )
+                },
+            );
+        }
+        Ok(())
+    }
+    /// Whether a `cargo add` that failed did its work: its entry is as asked, and a
+    /// later one still has to change its own requirement of the same crate. A
+    /// changed file is no proof, since a hand edit changes it too, and neither is a
+    /// requirement that was there already.
     fn wrote_unfinished(&self, project: &host::Project, place: usize) -> bool {
         let is_add = |cmd: &Vec<String>| cmd[0] == "add";
         if !self.requirements || !self.commands[place + 1..].iter().any(is_add) {
             return false;
         }
-        self.asked.contains_key(&place) && self.without_requirement(project, place).is_none()
-    }
-    /// The manifest that lacks the requirement the `cargo add` at `place` was asked
-    /// to write.
-    fn without_requirement(&self, project: &host::Project, place: usize) -> Option<&String> {
-        let (kind, requirement) = self.asked.get(&place)?;
-        self.writes.get(&place)?.iter().find(|path| {
-            !disk_text(project, path)
-                .is_ok_and(|text| requires(&text, kind, &self.name, requirement))
+        let asked = self.asked.get(&place).filter(|asked| !asked.holds);
+        asked.is_some_and(|asked| {
+            let specs = disk_text(project, &asked.path).and_then(|text| specs(&text));
+            specs.is_ok_and(|specs| is_as_asked(&specs, &asked.slot, asked.spec.as_ref()))
         })
     }
     /// Whether the change can write this manifest, itself or with a command.
@@ -1866,15 +1965,50 @@ fn same_requirement(a: &str, b: &str) -> bool {
     matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a == b)
 }
 
-/// Whether the manifest has this requirement for its own entry of the crate. One
-/// that cannot be read has none.
-fn requires(manifest: &str, kind: &str, name: &str, requirement: &str) -> bool {
-    let (Ok(doc), Ok(section)) = (parse(manifest), section(kind)) else {
-        return false;
-    };
-    let entry = doc.get(section).and_then(|entries| entries.get(name));
-    let written = entry.and_then(|e| e.as_str().or_else(|| e.get("version")?.as_str()));
-    written.is_some_and(|written| same_requirement(written, requirement))
+/// The names a manifest can give its sections of dependencies.
+const SECTIONS: [&str; 5] = [
+    "dependencies",
+    "dev-dependencies",
+    "build-dependencies",
+    "dev_dependencies",
+    "build_dependencies",
+];
+
+/// The place of a member's own entry, outside `[target]`.
+fn own_slot(kind: &str, key: &str) -> Outcome<Slot> {
+    Ok((String::new(), section(kind)?.into(), key.into()))
+}
+
+/// Every dependency entry of a manifest: its own, those `[workspace]` declares and
+/// those of each `[target]`.
+fn specs(manifest: &str) -> Outcome<BTreeMap<Slot, Spec>> {
+    let doc = parse(manifest)?;
+    let mut tables = vec![(String::new(), doc.as_item())];
+    tables.extend(doc.get("workspace").map(|t| ("workspace".into(), t)));
+    let targets = doc.get("target").and_then(Item::as_table_like);
+    for (target, table) in targets.into_iter().flat_map(|t| t.iter()) {
+        tables.push((format!("target.{target}"), table));
+    }
+    let mut specs = BTreeMap::new();
+    for (name, table) in tables {
+        for section in SECTIONS {
+            let entries = table.get(section).and_then(Item::as_table_like);
+            for (key, entry) in entries.into_iter().flat_map(|t| t.iter()) {
+                let slot = (name.clone(), section.into(), key.into());
+                specs.insert(slot, Spec::read(entry));
+            }
+        }
+    }
+    Ok(specs)
+}
+
+/// Whether the entry in this place is as asked, or gone when `asked` is `None`.
+fn is_as_asked(specs: &BTreeMap<Slot, Spec>, slot: &Slot, asked: Option<&Spec>) -> bool {
+    match (asked, specs.get(slot)) {
+        (Some(asked), Some(entry)) => asked.is_met_by(entry),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// The pin a rewritten requirement keeps: `=` or `~`, and nothing for the rest.
@@ -2099,13 +2233,7 @@ fn remove(parent: &mut Item, section: &str, key: &str, shared: bool) -> bool {
 }
 fn remove_uses(parent: &mut Item, key: &str) -> bool {
     let mut changed = false;
-    for section in [
-        "dependencies",
-        "dev-dependencies",
-        "build-dependencies",
-        "dev_dependencies",
-        "build_dependencies",
-    ] {
+    for section in SECTIONS {
         changed |= remove(parent, section, key, true);
     }
     changed
@@ -2161,9 +2289,11 @@ mod tests {
         let project = h.invocation().project().unwrap();
         let task = host::begin_task("Apply", false);
         let mut cargos = BTreeSet::new();
-        let checked = plan.settle(&project, &task, &mut cargos, &mut String::new());
+        let settled = plan.settle(&project, &task, &mut cargos, &mut String::new());
+        assert_eq!(settled, Ok(()));
+        let after = Files::from([(LOCK.into(), edited.into())]);
         assert_eq!(
-            checked.unwrap_err(),
+            plan.check(&after).unwrap_err(),
             "Cargo locked no sample version compatible with 1.1.0."
         );
         assert!(cargos.is_empty());
@@ -2173,6 +2303,41 @@ mod tests {
             ["Could not restore Cargo.lock. It changed during apply."]
         );
         assert_eq!(project.read_file(LOCK).unwrap(), edited);
+    }
+
+    #[test]
+    fn an_entry_is_as_asked_in_any_form() {
+        let slot = own_slot("normal", "sample").unwrap();
+        let read = |entry: &str| specs(&format!("[dependencies]\n{entry}\n")).unwrap();
+        let meets =
+            |asked: &str, entry: &str| is_as_asked(&read(entry), &slot, read(asked).get(&slot));
+        let asked = "sample = { version = '=1.1.0', features = ['a', 'b'] }";
+        for entry in [
+            asked,
+            "sample = { version = '= 1.1.0', features = ['c', 'b', 'a'] }",
+            "sample = { version = '=1.1.0', features = ['a', 'b'], default-features = true }",
+            "sample.version = '=1.1.0'\nsample.features = ['a', 'b']",
+        ] {
+            assert!(meets(asked, entry), "{entry}");
+        }
+        for entry in [
+            "sample = '=1.1.0'",
+            "sample = { version = '1.1.0', features = ['a', 'b'] }",
+            "sample = { path = 'sample', features = ['a', 'b'] }",
+            "sample = { workspace = true, features = ['a', 'b'] }",
+            "sample = { version = '=1.1.0', features = ['a', 'b'], default-features = false }",
+            "sample = { version = '=1.1.0', features = ['a', 'b'], default_features = false }",
+        ] {
+            assert!(!meets(asked, entry), "{entry}");
+        }
+        // Gone and there.
+        assert!(meets("", ""));
+        assert!(!meets(asked, ""));
+        assert!(!meets("", asked));
+        let plain = "sample.workspace = true";
+        let on = "sample = { workspace = true, default-features = true }";
+        assert!(meets(plain, on));
+        assert!(!meets(on, plain));
     }
 
     /// A workspace whose members use `sample`: member, requirement and versions.

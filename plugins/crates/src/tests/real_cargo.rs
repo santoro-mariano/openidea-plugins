@@ -4168,3 +4168,338 @@ fn real_cargo_refuses_an_old_section_name_in_the_preview() {
     let refused = preview(&f.host, &mut f.panel, msg).unwrap_err();
     assert!(refused.contains("dev_dependencies"), "{refused}");
 }
+
+/// A choice of features for these members' entries, without a version.
+fn configure(members: &[&str], features: &[&str], defaults: Option<bool>) -> Value {
+    let mut msg = member("add", members, "");
+    msg["features"] = json!(features);
+    if let Some(on) = defaults {
+        msg["defaults"] = json!(on);
+    }
+    msg
+}
+fn change_members(changes: Value) -> Value {
+    json!({"action":"membership","key":"sample","name":"sample","changes":changes})
+}
+fn remove_shared() -> Value {
+    json!({"action":"remove","destination":"root","name":"sample","members":[],"kind":"normal"})
+}
+
+/// An editor saves the text from before the change over a manifest while Cargo
+/// runs. Cargo ends well each time, so only the files tell.
+#[test]
+fn real_cargo_a_save_over_any_part_of_a_change_fails() {
+    const ONE: &str = "sample = '1.0'\n";
+    const INHERITS: &str = "sample.workspace = true\n";
+    let update = |version| shared(version);
+    let remove = || member("remove", &["a"], "");
+    for (case, root, a, b, msg, path, command) in [
+        (
+            "shared requirement",
+            PIN,
+            INHERITS,
+            "",
+            update("1.1.0"),
+            ROOT,
+            "tree",
+        ),
+        (
+            "while the lockfile moves",
+            ONE,
+            INHERITS,
+            "",
+            update("2.0.0"),
+            ROOT,
+            "update",
+        ),
+        ("removal", "", ONE, ONE, remove(), "a/Cargo.toml", "remove"),
+        (
+            "inherited removal",
+            ONE,
+            INHERITS,
+            "",
+            remove(),
+            "a/Cargo.toml",
+            "remove",
+        ),
+        (
+            "inherited features",
+            ONE,
+            INHERITS,
+            "",
+            configure(&["a"], &["extra"], None),
+            "a/Cargo.toml",
+            "tree",
+        ),
+        (
+            "own features",
+            "",
+            ONE,
+            "",
+            configure(&["a"], &["extra"], None),
+            "a/Cargo.toml",
+            "add",
+        ),
+        (
+            "no default features",
+            "",
+            ONE,
+            "",
+            configure(&["a"], &[], Some(false)),
+            "a/Cargo.toml",
+            "add",
+        ),
+        (
+            "a new member",
+            ONE,
+            INHERITS,
+            "",
+            change_members(json!({"b":true})),
+            "b/Cargo.toml",
+            "tree",
+        ),
+        (
+            "a member less",
+            ONE,
+            INHERITS,
+            INHERITS,
+            change_members(json!({"b":false})),
+            "b/Cargo.toml",
+            "tree",
+        ),
+        (
+            "a new declaration",
+            "",
+            "",
+            "",
+            inherit(&["a"], "1.0.0"),
+            ROOT,
+            "tree",
+        ),
+        (
+            "its first member",
+            "",
+            "",
+            "",
+            inherit(&["a"], "1.0.0"),
+            "a/Cargo.toml",
+            "tree",
+        ),
+        (
+            "shared removal",
+            ONE,
+            INHERITS,
+            ONE,
+            remove_shared(),
+            ROOT,
+            "tree",
+        ),
+        (
+            "its inherited use",
+            ONE,
+            INHERITS,
+            ONE,
+            remove_shared(),
+            "a/Cargo.toml",
+            "tree",
+        ),
+    ] {
+        let mut f = Setup {
+            shared: root,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let mut expected = f.files();
+        let saved = format!("{}# by hand\n", disk(&f.host, path));
+        // Only the plugin writes the file in these, so the restore leaves the edit.
+        if matches!(command, "tree" | "update") {
+            let place = f.disk.paths.iter().position(|p| *p == path).unwrap();
+            expected[place] = saved.clone();
+        }
+        let ran = Rc::new(std::cell::Cell::new(false));
+        let hook = ran.clone();
+        f.after(move |host, args| {
+            if args[0] == command && changes_files(args) {
+                hook.set(true);
+                host.add_file(path, &saved);
+            }
+        });
+        let result = f.change(msg);
+        assert!(ran.get(), "{case}: {result}");
+        let error = result["error"].as_str().unwrap_or_default();
+        let changed = format!("{path} changed during apply");
+        assert!(error.starts_with(&changed), "{case}: {result}");
+        assert_eq!(
+            result["undo"], "Undo is not offered: the change failed.",
+            "{case}"
+        );
+        assert_eq!(f.files(), expected, "{case}");
+    }
+}
+
+/// Somebody edits another part of a manifest while Cargo runs. The change is there
+/// at the end, in whatever form its entry has, so it is a success.
+#[test]
+fn real_cargo_a_change_passes_beside_an_edit_of_its_manifest() {
+    const ONE: &str = "sample = '1.0'\n";
+    const INHERITS: &str = "sample.workspace = true\n";
+    const BOTH: &str = "sample = '1.0'\n[dev-dependencies]\nsample = '1.0'\n";
+    const OPTIONAL: &str =
+        "sample = { version = '1.0', optional = true }\n[features]\nx = ['dep:sample']\n";
+    let with = |mut msg: Value, fields: Value| {
+        for (key, value) in fields.as_object().unwrap() {
+            msg[key] = value.clone();
+        }
+        msg
+    };
+    let upgrade = || member("upgrade", &["a"], "1.1.0");
+    let install = || member("add", &["a"], "1.1.0");
+    let remove = || member("remove", &["a"], "");
+    let dev = json!({"kind":"dev"});
+    let cases = [
+        ("shared line", ONE, INHERITS, "", shared("2.0.0")),
+        (
+            "shared table",
+            "sample = { version = '1.0', features = ['extra'] }\n",
+            INHERITS,
+            "",
+            shared("2.1.0"),
+        ),
+        (
+            "shared dotted",
+            "sample.version = '1.0'\n",
+            INHERITS,
+            "",
+            shared("2.1.0"),
+        ),
+        ("shared, lockfile only", ONE, INHERITS, "", shared("1.1.0")),
+        ("shared with a pin", PIN, INHERITS, PIN, shared("1.1.0")),
+        ("two uses, dev", "", BOTH, "", with(upgrade(), dev.clone())),
+        ("two uses, removal", "", BOTH, "", remove()),
+        ("optional", "", OPTIONAL, "", upgrade()),
+        ("optional removal", "", OPTIONAL, "", remove()),
+        (
+            "optional table",
+            "",
+            "early = '1.0'\n[dependencies.sample]\nversion = '1.0'\noptional = true\n",
+            "",
+            upgrade(),
+        ),
+        ("removal drops the declaration", ONE, INHERITS, "", remove()),
+        (
+            "removal keeps the declaration",
+            ONE,
+            INHERITS,
+            INHERITS,
+            remove(),
+        ),
+        (
+            "removal of a renamed entry",
+            "",
+            "mine = { package = 'sample', version = '1.0' }\n",
+            "",
+            remove(),
+        ),
+        (
+            "removal from two",
+            "",
+            ONE,
+            ONE,
+            member("remove", &["a", "b"], ""),
+        ),
+        (
+            "target uses",
+            ONE,
+            "sample.workspace = true\n[target.'cfg(unix)'.dependencies]\nsample.workspace = true\n",
+            "",
+            remove_shared(),
+        ),
+        (
+            "install",
+            "",
+            "",
+            "",
+            with(
+                member("add", &["a", "b"], "1.1.0"),
+                json!({"features":["extra", "std"],"defaults":false}),
+            ),
+        ),
+        (
+            "install, default named",
+            "",
+            "",
+            "",
+            with(install(), json!({"features":["default"]})),
+        ),
+        ("there already", "", "sample = '=1.1.0'\n", "", install()),
+        ("install dev", "", "", "", with(install(), dev)),
+        (
+            "inherit",
+            "",
+            "",
+            "",
+            with(inherit(&["a"], "1.0.0"), json!({"features":["extra"]})),
+        ),
+        (
+            "defaults on",
+            "",
+            "sample = { version = '1.0', default-features = false }\n",
+            "",
+            configure(&["a"], &["extra"], Some(true)),
+        ),
+        (
+            "inherited features",
+            "sample = { version = '1.0', default-features = false }\n",
+            "sample = { workspace = true, features = ['std'] }\n",
+            "",
+            configure(&["a"], &["extra"], Some(true)),
+        ),
+        (
+            "own and inherited",
+            ONE,
+            INHERITS,
+            ONE,
+            configure(&["a", "b"], &["extra"], None),
+        ),
+        (
+            "membership",
+            ONE,
+            INHERITS,
+            "",
+            change_members(json!({"a":false,"b":true})),
+        ),
+        (
+            "update all",
+            ONE,
+            INHERITS,
+            ONE,
+            json!({"action":"updateAll","scope":"","specs":["sample@1.0.0"]}),
+        ),
+    ];
+    for (case, root, a, b, msg) in cases {
+        let mut f = Setup {
+            shared: root,
+            a,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        let edited = Rc::new(std::cell::Cell::new(false));
+        let hook = edited.clone();
+        f.after(move |host, args| {
+            if args[0] != "metadata" && changes_files(args) && !hook.replace(true) {
+                let text = disk(host, "a/Cargo.toml");
+                let text = text.replace("edition", "description = 'by hand'\nedition");
+                host.add_file("a/Cargo.toml", &text);
+            }
+        });
+        let result = f.change(msg);
+        assert!(edited.get(), "{case}: {result}");
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(result["unchanged"], false, "{case}");
+        let text = disk(&f.host, "a/Cargo.toml");
+        assert!(text.contains("description = 'by hand'"), "{case}: {text}");
+    }
+}
