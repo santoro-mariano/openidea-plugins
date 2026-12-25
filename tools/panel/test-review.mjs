@@ -126,6 +126,10 @@ test("the dialog requests its preview and waits for the IDE before closing on ap
   assert.equal(sent.at(-1), "review:apply:123");
   receive("review:close");
   assert.equal(sent.at(-1), "close");
+  fields.apply.disabled = false;
+  receive("review:data:null");
+  assert.equal(fields.title.textContent, "Preview unavailable");
+  assert.equal(fields.apply.disabled, true);
 });
 
 test("TOML highlighting preserves manifest text and quoted comment markers", () => {
@@ -213,6 +217,21 @@ test("Cargo dry runs highlight package changes and diagnostics without changing 
   assert.deepEqual(styled("warning"), ["warning:"]);
   assert.deepEqual(styled("error"), ["error[E001]:"]);
   assert.ok(styled("command").includes("--precise"));
+});
+
+test("a crate named with its source keeps the colors of its name and version", () => {
+  const raw =
+    "$ cargo update -p registry+https://github.com/rust-lang/crates.io-index#sample@1.0.0 --precise 1.1.0";
+  const tokens = review().highlightCargo(raw);
+  assert.equal(tokens.map((t) => t.text).join(""), raw);
+  const styled = (kind) =>
+    Array.from(
+      tokens.filter((t) => t.kind === kind),
+      (t) => t.text,
+    );
+  assert.deepEqual(styled("crate"), ["sample"]);
+  assert.deepEqual(styled("old"), ["1.0.0"]);
+  assert.deepEqual(styled("new"), ["1.1.0"]);
 });
 
 test("command tab preserves trailing whitespace and recognizes separate Cargo invocations", () => {

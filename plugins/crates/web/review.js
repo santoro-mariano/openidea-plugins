@@ -151,9 +151,10 @@ function highlightCargo(output) {
         previous === "add" ||
         previous === "remove"
       ) {
-        const spec = /^([\w-]+)(?:(@=?)([\w.+-]+))?$/.exec(word);
+        const spec = /^(\S+#)?([\w-]+)(?:(@=?)([\w.+-]+))?$/.exec(word);
         if (spec) {
-          const [, name, separator, version] = spec;
+          const [, source, name, separator, version] = spec;
+          add(source);
           add(name, "crate");
           add(separator);
           add(version, verb === "add" ? "new" : "old");

@@ -61,6 +61,30 @@ class Panels(unittest.TestCase):
             else:
                 self.assertEqual(set(caps["required"]), {"project.read", "process:openidea-board-helper"})
 
+    def test_crates_package_content(self):
+        import re
+        import tomllib
+        base = ROOT / "plugins/crates"
+        web = base / "web"
+        makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
+        assets = set(re.search(r"^crates: panel_assets = (.*)$", makefile, re.M)[1].split())
+        recipe = re.search(r"^\tcp (.*) plugins/\$@/web/$", makefile, re.M)[1]
+        copied = set(re.findall(r"tools/panel/([\w.-]+)", recipe))
+        manifest = tomllib.loads((base / "plugin.toml").read_text(encoding="utf-8"))
+        contributes = manifest["contributes"]
+        used = [entry["web"] for entry in contributes["views"] + contributes["dialogs"]]
+        for page in sorted(web.glob("*.html")):
+            html = page.read_text(encoding="utf-8")
+            self.assertNotIn("mock.js", html, page.name)
+            used += ["web/" + link for link in re.findall(r'\b(?:src|href)="([^"#]+)"', html)]
+        for path in used:
+            with self.subTest(used=path):
+                self.assertTrue((base / path).is_file() or Path(path).name in copied)
+        for file in web.iterdir():
+            with self.subTest(file=file.name):
+                self.assertNotIn(file.name, {"mock.js", "app.html"})
+                self.assertTrue(file.suffix in {".html", ".css", ".js"} or f"web/{file.name}" in assets)
+
     def test_panel_has_uploader_and_device_options(self):
         html = (ROOT / "plugins/electronics/web/index.html").read_text()
         for name in ("provider", "target", "board", "option", "hint", "setup"):

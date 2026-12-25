@@ -27,14 +27,62 @@ fn app_review_routes_only_dialog_events() {
     assert_eq!(
         host.view_messages(),
         [
-            ("crates".into(), "review:ready".into()),
-            ("cargo-review".into(), "review:data:{}".into()),
+            ("cargo-review".into(), "review:data:null".into()),
             ("crates".into(), "review:apply:abc".into()),
             ("cargo-review".into(), "review:close".into()),
             ("crates".into(), "review:closed".into()),
         ]
     );
     assert!(panel.pending.is_none());
+}
+
+/// What the plugin posts when the review dialog has loaded.
+fn dialog_data(h: &MockHost, p: &mut Panel) -> Value {
+    let before = h.view_messages().len();
+    p.handle(
+        "cargo-review",
+        ViewEvent::Message("review:ready".into()),
+        &h.invocation(),
+    )
+    .unwrap();
+    let messages = h.view_messages();
+    assert_eq!(messages.len(), before + 1, "{messages:?}");
+    let (view, message) = messages.last().unwrap();
+    assert_eq!(view, "cargo-review");
+    serde_json::from_str(message.strip_prefix("review:data:").unwrap()).unwrap()
+}
+
+#[test]
+fn the_dialog_shows_the_plan_that_apply_will_run() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), plan);
+    // The page cannot send the dialog another text.
+    let sent = h.view_messages().len();
+    let other = ViewEvent::Message(r#"review:data:{"summary":"other"}"#.into());
+    p.handle("crates", other, &h.invocation()).unwrap();
+    assert_eq!(h.view_messages().len(), sent);
+
+    // A dialog of another project, then this one again.
+    h.set_project_root(Some("/other"));
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    h.set_project_root(None);
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    h.set_project_root(Some("/project"));
+    assert_eq!(dialog_data(&h, &mut p), plan);
+
+    let next = preview(&h, &mut p, membership(json!({"b":true}))).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), next);
+    call(&h, &mut p, json!({"op":"cancel"})).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    apply(&h, &mut p, &plan).unwrap();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
+    // A refused preview drops the one before.
+    preview(&h, &mut p, membership(json!({"a":false}))).unwrap_err();
+    assert_eq!(dialog_data(&h, &mut p), Value::Null);
 }
 
 #[test]
@@ -90,6 +138,13 @@ fn search_uses_host_http_without_a_process() {
 use openidea_plugin::{HttpResponse, ProcessOutput, mock::MockHost};
 use workspace::{LOCK, ROOT};
 
+mod editor;
+mod quick;
+mod real_cargo;
+mod undo;
+use real_cargo::Fixture;
+pub use real_cargo::{sync_in, sync_out};
+
 const ROOT_TEXT: &str = "[workspace]\r\nmembers=['a','b']\r\n[workspace.dependencies]\r\nsample='1'\r\nunused={git='https://example.org'}\r\n";
 const A: &str = "[dependencies]\nsample.workspace=true\nsample_utils = '1'\n";
 const REG: &str = "registry+https://github.com/rust-lang/crates.io-index";
@@ -143,11 +198,23 @@ fn preview(h: &MockHost, p: &mut Panel, mut msg: Value) -> Outcome<Value> {
     msg["op"] = json!("preview");
     call(h, p, msg)
 }
+/// What the review dialog sends when the user confirms.
+fn confirm(h: &MockHost, p: &mut Panel, token: &Value) {
+    let message = format!("review:apply:{}", token.as_str().unwrap());
+    p.handle("cargo-review", ViewEvent::Message(message), &h.invocation())
+        .unwrap();
+}
 fn apply(h: &MockHost, p: &mut Panel, plan: &Value) -> Outcome<Value> {
+    confirm(h, p, &plan["token"]);
     call(h, p, json!({"op":"apply","token":plan["token"]}))
 }
 fn read(h: &MockHost, path: &str) -> String {
     h.invocation().project().unwrap().read_file(path).unwrap()
+}
+/// The text on disk, whatever an editor holds.
+fn disk(h: &MockHost, path: &str) -> String {
+    let bytes = h.invocation().project().unwrap().read_bytes(path).unwrap();
+    String::from_utf8(bytes).unwrap()
 }
 fn membership(changes: Value) -> Value {
     json!({"action":"membership","key":"sample","name":"sample","changes":changes})
@@ -339,6 +406,7 @@ fn batch_and_single_update_dry_runs() {
 #[test]
 fn individual_actions_validate_and_preview() {
     let h = fixture();
+    h.add_file("a/Cargo.toml", "[dependencies]\nsample = '1'\n");
     let mut p = Panel::default();
     let mut msg = json!({"action":"add","members":["a"],"name":"sample","kind":"normal","features":["std"],"defaults":false});
     preview(&h, &mut p, msg.clone()).unwrap();
@@ -375,6 +443,11 @@ fn shared_direct_and_root_install() {
         let h = fixture();
         let mut p = Panel::default();
         let name = if dest == "root" { "new_dep" } else { "sample" };
+        if dest == "member" {
+            // The fake Cargo writes no lockfile, so it has the result already.
+            let lock = read(&h, LOCK).replace("['sample']", "['sample 1.0.0-beta.1']");
+            h.add_file(LOCK, &format!("{lock}[[package]]\nname='sample'\nversion='1.2.3'\nsource='{REG}'\n[[package]]\nname='b'\nversion='0.1.0'\ndependencies=['sample 1.2.3']\n"));
+        }
         let members = if dest == "root" {
             json!([])
         } else {
@@ -457,24 +530,24 @@ fn real_cargo_metadata_preview_and_removal() {
     );
     h.add_file(LOCK, &fs::read_to_string(tmp.path().join(LOCK)).unwrap());
     h.on_process("cargo", run);
-    let mut p = Panel::default();
-    let data = call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    let path = tmp.path().join("a/Cargo.toml");
+    let mut f = Fixture::with_folder(h, tmp, vec![ROOT, "a/Cargo.toml", LOCK]);
+    let data = call(&f.host, &mut f.panel, json!({"op":"workspace"})).unwrap();
     assert_eq!(data["resolved"], true);
     assert_eq!(data["deps"][0]["shared"], true);
     assert_eq!(data["workspaceDeps"][0]["protected"]["sample"], "Self");
     let plan = preview(
-        &h,
-        &mut p,
+        &f.host,
+        &mut f.panel,
         json!({"action":"remove","members":["a"],"kind":"normal","name":"sample"}),
     )
     .unwrap();
-    let path = tmp.path().join("a/Cargo.toml");
     assert!(
         fs::read_to_string(&path)
             .unwrap()
             .contains("sample.workspace")
     );
-    let result = apply(&h, &mut p, &plan).unwrap();
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
     assert!(
         !fs::read_to_string(&path)
@@ -516,7 +589,16 @@ fn blocking_operations_use_background_budget() {
     let mut p = Panel::default();
     call(&h, &mut p, json!({"op":"workspace"})).unwrap();
     assert!(call(&h, &mut p, json!({"op":"search","query":"sample"})).is_err());
-    assert_eq!(h.tasks().len(), 2);
+    preview(&h, &mut p, remove()).unwrap();
+    let titles: Vec<_> = h.tasks().iter().map(|t| t.title.clone()).collect();
+    assert_eq!(
+        titles,
+        [
+            "Read Cargo workspace",
+            "Search crates.io",
+            "Preview Cargo changes"
+        ]
+    );
     assert!(h.tasks().iter().all(|t| t.ended));
 }
 #[test]
@@ -545,7 +627,11 @@ fn root_package_alias_removal_preserves_direct_and_unrelated_keys() {
 }
 #[test]
 fn direct_upgrade_keeps_pin_policy() {
-    for (req, expected) in [("^1", "sample@2.0.0"), ("=1.0.0", "sample@=2.0.0")] {
+    for (req, expected) in [
+        ("^1", "sample@2.0.0"),
+        ("=1.0.0", "sample@=2.0.0"),
+        ("~1.2", "sample@~2.0.0"),
+    ] {
         let h = fixture();
         h.add_file("a/Cargo.toml", &format!("[dependencies]\nsample='{req}'"));
         let mut m = metadata();
@@ -554,14 +640,7 @@ fn direct_upgrade_keeps_pin_policy() {
         preview(&h,&mut Panel::default(),json!({"action":"upgrade","name":"sample","version":"2.0.0","kind":"normal","members":["a"]})).unwrap();
         assert_eq!(
             h.process_runs().last().unwrap().args,
-            [
-                "add",
-                expected,
-                "--default-features",
-                "-p",
-                "a",
-                "--dry-run"
-            ]
+            ["add", expected, "-p", "a", "--dry-run"]
         );
     }
 }
@@ -913,4 +992,87 @@ fn local_audit_handles_findings_and_missing_tools() {
         call(&h, &mut p, json!({"op":"workspace"})).unwrap()["audit"],
         json!({"sample@1.0.0-beta.1":["RUSTSEC-2020-0001 · Example"]})
     );
+}
+
+#[test]
+fn compatible_versions() {
+    let cases: Vec<(String, String, bool)> =
+        serde_json::from_str(include_str!("tests/version-lines.json")).unwrap();
+    for (a, b, same) in cases {
+        let parse = |v: &str| semver::Version::parse(v).unwrap();
+        assert_eq!(
+            workspace::same_line(&parse(&a), &parse(&b)),
+            same,
+            "{a} {b}"
+        );
+    }
+}
+
+#[test]
+fn member_update_past_the_requirement() {
+    let update = |kind: &str| json!({"action":"update","name":"sample","version":"2.0.0","kind":kind,"members":["a"]});
+    let shared = fixture();
+    // Refused, with the flag the page needs to ask for the workspace change.
+    let reply = preview(&shared, &mut Panel::default(), update("normal")).unwrap();
+    assert_eq!(
+        reply,
+        json!({"error":"Change this shared requirement in the workspace Cargo.toml.","sharedRequirement":true})
+    );
+    drop(shared);
+
+    let with = |manifest: &str, field: &str, value: &str| {
+        let h = fixture();
+        h.add_file("a/Cargo.toml", manifest);
+        let mut m = metadata();
+        m["packages"][0]["dependencies"][0][field] = json!(value);
+        process(&h, m, false);
+        h
+    };
+    for (manifest, field, value, expected) in [
+        (
+            "[dependencies]\ns={package='sample',version='1'}\n",
+            "rename",
+            "s",
+            "Cannot replace a path, Git or renamed dependency",
+        ),
+        (
+            "[target.'cfg(unix)'.dependencies]\nsample='1'\n",
+            "target",
+            "cfg(unix)",
+            "Edit target-specific dependencies in Cargo.toml",
+        ),
+    ] {
+        let h = with(manifest, field, value);
+        let err = preview(&h, &mut Panel::default(), update("normal")).unwrap_err();
+        assert_eq!(err, expected);
+    }
+
+    let mut f = Fixture::with_fake_cargo(with("[dev-dependencies]\nsample='1'\n", "kind", "dev"));
+    let plan = preview(&f.host, &mut f.panel, update("dev")).unwrap();
+    assert_eq!(
+        f.host.process_runs().last().unwrap().args,
+        ["add", "sample@2.0.0", "--dev", "-p", "a", "--dry-run"]
+    );
+    assert!(
+        plan["preview"]
+            .as_str()
+            .unwrap()
+            .ends_with("$ cargo update -p sample --precise 2.0.0")
+    );
+    // The fake Cargo resolves nothing, so the chosen version is not locked.
+    assert_eq!(
+        apply(&f.host, &mut f.panel, &plan).unwrap()["error"],
+        "Cargo locked no sample version compatible with 2.0.0."
+    );
+}
+
+#[test]
+fn a_failed_change_that_was_restored_says_every_file_is_as_before() {
+    let h = fixture();
+    let mut p = Panel::default();
+    let plan = preview(&h, &mut p, remove()).unwrap();
+    process(&h, metadata(), true);
+    let result = apply(&h, &mut p, &plan).unwrap();
+    assert!(!result["error"].is_null(), "{result}");
+    assert_eq!(result["diff"], "Every file is as it was before the change.");
 }

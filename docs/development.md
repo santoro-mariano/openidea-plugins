@@ -30,6 +30,24 @@ then refresh Settings → Plugins. The unsigned packages are
 Open a trusted project at its root. For the crate manager, use the Cargo
 package or workspace root. Review the project and save edits first.
 
+## Crate Manager benchmarks and browser flows
+
+`make check` runs each page and Rust benchmark case once, and CI does the same
+on three systems. It records no times. To measure them, run
+
+```sh
+cargo bench --locked -p rust-crate-manager --bench panel
+node tools/panel/bench-crates.mjs
+```
+
+`make crates-flows` drives the Crates page in a real browser with sample data.
+It needs the `playwright-core` package folder and a Chrome executable. The
+repository has no npm packages, so `make check` and CI do not run it.
+
+```sh
+make crates-flows PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core CHROME=/path/to/chrome
+```
+
 ## What's New in OpenIDEA
 
 Each plugin keeps its own `CHANGELOG.md`. Start a new plugin with a section

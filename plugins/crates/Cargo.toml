@@ -19,4 +19,9 @@ similar = "2.7"
 form_urlencoded = "1"
 
 [dev-dependencies]
+criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 tempfile = "3"
+
+[[bench]]
+name = "panel"
+harness = false

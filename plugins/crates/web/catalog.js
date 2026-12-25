@@ -167,3 +167,12 @@ function sourceBadge(data, scope, refs) {
   if (source === "Workspace" && !Object.hasOwn(data.members, scope)) return "";
   return source;
 }
+// The same compatibility lines as `same_line` in the plugin. This only colors the
+// update arrow: the plugin decides what needs a review.
+function isBreaking(from, to) {
+  const line = (version) => {
+    const [major, minor, patch] = version.split(/[-+]/)[0].split(".");
+    return major !== "0" ? major : minor !== "0" ? "0." + minor : "0.0." + patch;
+  };
+  return Boolean(from && to) && from.split(", ").some((v) => line(v) !== line(to));
+}

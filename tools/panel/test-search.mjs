@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 import { test } from "node:test";
+import { loadPanel, panelScripts } from "./crates-page.mjs";
 
 function panel() {
   const elements = new Map(),
@@ -33,18 +34,8 @@ function panel() {
       ctx.report({ busy: op });
     },
   };
-  const src = readFileSync(
-    new URL("../../plugins/crates/web/app.js", import.meta.url),
-    "utf8",
-  );
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
-  runInNewContext(src + "\nlist = () => {};", ctx);
+  loadPanel(ctx, ["catalog.js", ...panelScripts()]);
+  runInNewContext("list = () => {};", ctx);
   const type = (value, isComposing = false) => {
     $("query").value = value;
     $("query").oninput({ isComposing });
@@ -160,11 +151,9 @@ function renderPanel() {
     URL,
     openidea: { postMessage: (msg) => sent.push(msg) },
   };
-  const src = readFileSync(
-    new URL("../../plugins/crates/web/app.js", import.meta.url),
-    "utf8",
-  );
-  runInNewContext(src, ctx);
+  loadPanel(ctx, ["catalog.js"]);
+  ctx.sourceBadge = () => "";
+  loadPanel(ctx);
   return { ctx, $, sent };
 }
 
@@ -273,13 +262,6 @@ test("workspace removal previews the selected key and waits for confirmation", (
   ctx.WORKSPACE = $("scope").value = ":workspace";
   ctx.request = (op, fields) => sent.push({ op, ...fields });
   $("features").querySelectorAll = $("members").querySelectorAll = () => [];
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   const pills = new Set();
   $("installed").classList = {
     toggle(name, on) {
@@ -313,17 +295,13 @@ test("workspace removal previews the selected key and waits for confirmation", (
   });
   assert.equal(sent[1], "review:open");
   ctx.reviewMessage("review:ready");
-  assert.equal(
-    JSON.parse(sent[2].slice("review:data:".length)).confirmation,
-    "Remove from workspace",
-  );
   ctx.reviewMessage("review:apply:old");
-  assert.equal(sent.length, 3);
+  assert.equal(sent.length, 2);
   ctx.reviewMessage("review:apply:preview-id");
   ctx.reviewMessage("review:closed");
-  assert.equal(sent.length, 4);
-  assert.equal(sent[3].op, "apply");
-  assert.equal(sent[3].token, "preview-id");
+  assert.equal(sent.length, 3);
+  assert.equal(sent[2].op, "apply");
+  assert.equal(sent[2].token, "preview-id");
 });
 
 test("closing a review cancels once and ignores late confirmations", () => {
@@ -333,6 +311,443 @@ test("closing a review cancels once and ignores late confirmations", () => {
   ctx.reviewMessage("review:closed");
   ctx.reviewMessage("review:apply:abc");
   assert.deepEqual(sent, ["review:open", "cancel"]);
+});
+
+// A page with one request log, past the first workspace load.
+function oneClick() {
+  const page = renderPanel();
+  const { ctx, sent } = page;
+  ctx.request = (op, fields) => {
+    sent.push({ op, ...fields });
+    ctx.report({ busy: op });
+  };
+  ctx.options = () => {};
+  runInNewContext("reset = list = () => {};", ctx);
+  const reply = (msg) => {
+    ctx.report(msg);
+    ctx.report({ done: true });
+  };
+  const change = (dep = {}, version = "1.1.0", fields = {}) => {
+    ctx.previewDependency(
+      { name: "time" },
+      { name: "time", version: "1.0.0", ...dep },
+      false,
+      { destination: "member", members: ["app"], version, ...fields },
+    );
+  };
+  const ops = () => sent.map((item) => item.op ?? item);
+  return { ...page, reply, change, ops };
+}
+
+test("a quick change applies without the review and offers Undo", () => {
+  const { $, reply, change, ops, sent } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  assert.deepEqual(ops(), ["preview", "apply"]);
+  assert.equal(sent[1].token, "a");
+  reply({
+    diff: "d",
+    error: null,
+    moves: "Also moves time to 1.1.0 in b.",
+    undo: "",
+  });
+  assert.equal(ops().at(-1), "workspace");
+  assert.equal($("lastChange").hidden, false);
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Also moves time to 1.1.0 in b.",
+  );
+  assert.equal($("undo").hidden, false);
+});
+
+test("without quick the review opens, also after a failed one-click change", () => {
+  const { ctx, $, reply, change, ops } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({ diff: "No changes.", error: "resolver said no", moves: "", undo: "x" });
+  assert.equal($("diff").textContent, "No changes.");
+  assert.notEqual($("lastChange").hidden, false);
+  // The workspace is read again, then the error returns to the footer.
+  ctx.report({ done: true });
+  assert.match($("status").textContent, /resolver said no/);
+  change();
+  reply({ preview: "diff", token: "b" });
+  assert.equal(ops().at(-1), "review:open");
+});
+
+test("a reviewed change shows its diff, who moved, and Undo", () => {
+  const { ctx, $, reply, change, ops } = oneClick();
+  change({}, "2.0.0");
+  reply({ preview: "diff", token: "a", quick: false });
+  ctx.reviewMessage("review:apply:a");
+  assert.equal(ops().at(-1), "apply");
+  reply({ diff: "d", error: null, moves: "Also moves time.", undo: "" });
+  assert.equal($("diff").textContent, "d");
+  assert.equal($("lastText").textContent, "Changes applied. Also moves time.");
+  assert.equal($("lastChange").hidden, false);
+});
+
+test("Undo restores, and a reason replaces the button", () => {
+  const { $, reply, change, ops } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "",
+    undo: "Undo is not offered: this change created Cargo.lock.",
+  });
+  assert.equal($("undo").hidden, true);
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Undo is not offered: this change created Cargo.lock.",
+  );
+  reply({ done: true });
+  $("undo").onclick();
+  assert.equal(ops().at(-1), "undo");
+  reply({ diff: "d", undone: true });
+  assert.equal($("lastChange").hidden, true);
+  assert.equal(ops().at(-1), "workspace");
+});
+
+test("Undo clicked during a change does not undo that change", () => {
+  const workspace = { members: {}, deps: [], canUndo: true };
+  const done = { diff: "d", error: null, moves: "", undo: "" };
+  for (const quick of [true, false])
+    for (const clicked of ["preview", "apply"]) {
+      const { ctx, $, reply, change, ops } = oneClick();
+      const what = `quick: ${quick}, clicked during ${clicked}`;
+      const reload = () => {
+        for (const [op, answer] of [
+          ["workspace", workspace],
+          ["updates", { updates: [] }],
+          ["search", { results: [] }],
+        ]) {
+          assert.equal(ops().at(-1), op, what);
+          reply(answer);
+        }
+      };
+      const click = (op) => {
+        assert.equal(ops().at(-1), op, what);
+        if (op === clicked) $("undo").onclick();
+      };
+      change();
+      reply({ preview: "diff", token: "a", quick: true });
+      reply(done);
+      reload();
+      assert.equal($("undo").hidden, false, what);
+      const before = ops().length;
+
+      change({}, "1.2.0");
+      click("preview");
+      reply({ preview: "diff", token: "b", quick });
+      if (!quick) ctx.reviewMessage("review:apply:b");
+      click("apply");
+      reply(done);
+      reload();
+      assert.equal($("undo").hidden, false, what);
+      assert.deepEqual(
+        ops().slice(before),
+        [
+          "preview",
+          ...(quick ? [] : ["review:open"]),
+          "apply",
+          "workspace",
+          "updates",
+          "search",
+        ],
+        what,
+      );
+    }
+});
+
+test("a breaking update is marked on the row", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "app";
+  const dep = { name: "time", member: "app", registry: true, shared: true };
+  const update = (version, latest) =>
+    ctx.group(
+      "Installed",
+      [{ name: "time", refs: [{ ...dep, version }], latest }],
+      "",
+    ).children[1].children[1];
+  assert.equal(update("1.0.0", "1.1.0").className, "rowAction new");
+  const breaking = update("1.0.0", "2.0.0");
+  assert.equal(breaking.className, "rowAction new breaking");
+  assert.match(breaking["aria-label"], /breaking version/);
+});
+
+test("a row of several entries is breaking when one of them is", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "";
+  const badge = (fields) => {
+    const row = { name: "time", latest: "2.1.0", ...fields };
+    const item = ctx.group("Installed", [row], "").children[1];
+    return item.children.find((node) => node.textContent === "↑ 2.1.0");
+  };
+  for (const [versions, breaking] of [
+    [["2.0.0", "2.0.0"], false],
+    [["2.0.0", "1.0.0", "2.0.0"], true],
+    [["2.0.0", "2.0.0, 1.0.0"], true],
+    [["2.0.0", "", undefined], false],
+    [["", "1.0.0"], true],
+  ]) {
+    const refs = versions.map((version) => ({ name: "time", version }));
+    const { className, title } = badge({ refs });
+    assert.equal(className, breaking ? "new breaking" : "new", versions.join());
+    assert.equal(
+      title,
+      breaking ? "Breaking update available" : "Update available",
+    );
+  }
+  // Only the entries of the members count.
+  const transitive = badge({ version: "1.0.0", parents: ["app"] });
+  assert.equal(transitive.className, "new");
+});
+
+test("an inherited update past the requirement previews the workspace change", () => {
+  const { ctx, $, reply, change, ops, sent } = oneClick();
+  $("scope").value = "app";
+  change({ shared: true, key: "time" }, "2.0.0");
+  reply({ error: "Change this shared requirement.", sharedRequirement: true });
+  assert.deepEqual(ops(), ["preview", "preview"]);
+  const { op, action, destination, members, kind, key, version } = sent[1];
+  assert.deepEqual(
+    { op, action, destination, members: [...members], kind, key, version },
+    {
+      op: "preview",
+      action: "update",
+      destination: "root",
+      members: [],
+      kind: "normal",
+      key: "time",
+      version: "2.0.0",
+    },
+  );
+  assert.doesNotMatch($("status").textContent, /shared requirement/);
+  reply({ preview: "diff", token: "a", quick: false });
+  assert.equal(ops().at(-1), "review:open");
+  assert.equal($("scope").value, "app");
+  ctx.reviewMessage("review:closed");
+});
+
+test("the default features choice is sent only when the user changed it", () => {
+  const { ctx, $, sent } = renderPanel();
+  ctx.request = (op, fields) => sent.push(JSON.parse(JSON.stringify(fields)));
+  $("scope").value = "";
+  $("kind").value = "normal";
+  $("version").value = "1.1.0";
+  $("members").querySelectorAll = () => [{ value: "app" }];
+  for (const [refs, checked, expected] of [
+    [[{ defaults: true }], true, undefined],
+    [[{ defaults: true }], false, false],
+    [[{ defaults: false }], false, undefined],
+    [[{ defaults: false }], true, true],
+    [undefined, true, true],
+    [undefined, false, false],
+  ]) {
+    ctx.row = {
+      name: "time",
+      refs: refs?.map((dep) => ({
+        member: "app",
+        kind: "normal",
+        version: "1.0.0",
+        ...dep,
+      })),
+    };
+    $("defaults").checked = checked;
+    $("primary").disabled = false;
+    runInNewContext("selection = row", ctx);
+    ctx.preview(false);
+    assert.equal(sent.at(-1).defaults, expected, JSON.stringify(refs));
+  }
+});
+
+test("features of an inherited dependency can change with its version", () => {
+  const { ctx, $ } = renderPanel();
+  $("scope").value = "app";
+  $("kind").value = "normal";
+  $("version").value = "1.1.0";
+  $("members").querySelectorAll = () => [{ value: "app" }];
+  $("installed").classList = { toggle() {} };
+  runInNewContext(
+    'showSourceIcon = filterFlags = () => {}; versions = [{version:"1.1.0"}]; selection={name:"time",refs:[{member:"app", kind:"normal", shared:true, version:"1.0.0", features:[]}]}; controls()',
+    ctx,
+  );
+  assert.equal($("featureBox").disabled, false);
+});
+
+test("a member change that keeps its feature choices adds no sentence", () => {
+  const { $, reply, change } = oneClick();
+  const dep = { shared: true, features: [], defaults: true };
+  change(dep, "1.1.0", { features: ["late"] });
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({ diff: "d", error: null, moves: "", undo: "" });
+  assert.equal($("lastText").textContent, "time updated to 1.1.0");
+});
+
+test("the workspace change says when it leaves feature choices out", () => {
+  const lost = "Feature choices were not applied. Choose them again.";
+  for (const [fields, note] of [
+    [{ features: ["late"] }, true],
+    [{ features: [], defaults: false }, true],
+    [{ features: [] }, false],
+    // The row's arrow sends what the entry has.
+    [{ features: ["std"], defaults: true }, false],
+  ]) {
+    for (const quick of [true, false]) {
+      const { ctx, $, reply, change } = oneClick();
+      const dep = { shared: true, features: ["std"], defaults: true };
+      change(dep, "2.0.0", fields);
+      reply({ error: "refused", sharedRequirement: true });
+      reply({ preview: "diff", token: "a", quick });
+      if (!quick) ctx.reviewMessage("review:apply:a");
+      reply({ diff: "d", error: null, moves: "Also moves time.", undo: "" });
+      const text =
+        (quick ? "time updated to 2.0.0" : "Changes applied") +
+        ". Also moves time.";
+      assert.equal($("lastText").textContent, note ? text + " " + lost : text);
+    }
+  }
+});
+
+test("a member's own entry is never turned into a workspace change", () => {
+  const { $, reply, change, ops } = oneClick();
+  change({ shared: false }, "2.0.0");
+  reply({ error: "refused", sharedRequirement: true });
+  assert.deepEqual(ops(), ["preview"]);
+  assert.match($("status").textContent, /refused/);
+});
+
+test("the workspace button says Update or Downgrade, not a lockfile change", () => {
+  const { ctx, $ } = renderPanel();
+  ctx.WORKSPACE = $("scope").value = ":workspace";
+  $("features").querySelectorAll = $("members").querySelectorAll = () => [];
+  $("installed").classList = { toggle() {} };
+  $("kind").value = "normal";
+  const label = (version) => {
+    $("version").value = version;
+    runInNewContext(
+      'showSourceIcon = filterFlags = () => {}; versions = [{}]; selection={name:"time",key:"time",refs:[{version:"1.2.0", req:"^1", inheritors:["a"]}]}; controls()',
+      ctx,
+    );
+    return $("primary").textContent;
+  };
+  assert.equal(label("2.0.0"), "Update");
+  assert.equal(label("1.0.0"), "Downgrade");
+  assert.equal(label("1.2.0"), "Update");
+});
+
+test("a reason after moved members ends each sentence once", () => {
+  const { $, reply, change } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "Also moves time to 1.1.0 in b.",
+    undo: "Undo is not offered: it could not be saved.",
+  });
+  assert.equal(
+    $("lastText").textContent,
+    "time updated to 1.1.0. Also moves time to 1.1.0 in b. Undo is not offered: it could not be saved.",
+  );
+});
+
+test("a change that changed no file says so, without Undo", () => {
+  const { $, reply, change } = oneClick();
+  change();
+  reply({ preview: "diff", token: "a", quick: true });
+  reply({
+    diff: "d",
+    error: null,
+    moves: "",
+    undo: "",
+    unchanged: true,
+  });
+  assert.equal($("lastText").textContent, "Nothing changed");
+  assert.equal($("undo").hidden, true);
+});
+
+test("the Undo button and its text follow the workspace reply", () => {
+  const known = "Nothing changed. Last change: Update time · 1.1.0";
+  const unknown = "Nothing changed. You can still undo the last applied change.";
+  const still = "You can still undo the last applied change.";
+  const workspace = (canUndo) => ({ members: {}, deps: [], canUndo });
+  const nothing = { diff: "d", error: null, moves: "", undo: "", unchanged: true };
+  const start = () => {
+    const page = oneClick();
+    const apply = (result, title = "Update time · 1.1.0") => {
+      page.change();
+      page.reply({ preview: "diff", token: "a", quick: true, title });
+      page.reply({ diff: "d", error: null, moves: "", undo: "", ...result });
+    };
+    const shows = (text, button) => {
+      assert.equal(page.$("lastText").textContent, text);
+      assert.equal(page.$("lastChange").hidden, !text);
+      assert.equal(page.$("undo").hidden, !button);
+    };
+    return { ...page, apply, shows };
+  };
+
+  let page = start();
+  page.reply(workspace(false));
+  page.shows("", false);
+  page.reply(workspace(true));
+  page.shows(still, true);
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows(unknown, true);
+
+  page = start();
+  page.apply({});
+  page.reply(workspace(true));
+  page.shows("time updated to 1.1.0", true);
+  page.apply(nothing, "Update other · 2.0.0");
+  page.reply(workspace(true));
+  page.shows(known, true);
+  // Edited by hand since: the button goes, and so does what it would undo.
+  page.reply(workspace(false));
+  page.shows("Nothing changed", false);
+
+  page = start();
+  page.apply({});
+  page.reply(workspace(false));
+  page.shows("time updated to 1.1.0", false);
+  page.reply({ diff: "d", undone: true });
+  page.reply(workspace(false));
+  page.shows("", false);
+  // Undone here, then changed elsewhere: the title from before is no longer the last.
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows(unknown, true);
+
+  page = start();
+  page.apply({}, "Remove time?");
+  page.apply(nothing);
+  page.reply(workspace(true));
+  page.shows("Nothing changed. Last change: Remove time", true);
+});
+
+test("a failed change does not become the last one", () => {
+  const { $, reply, change } = oneClick();
+  const preview = { preview: "diff", token: "a", quick: true };
+  const workspace = { members: {}, deps: [], canUndo: true };
+  change();
+  reply({ ...preview, title: "Update time · 1.1.0" });
+  reply({ diff: "d", error: null, moves: "", undo: "" });
+  change({}, "1.2.0");
+  reply({ ...preview, title: "Update time · 1.2.0" });
+  reply({ diff: "d", error: "resolver said no", moves: "", undo: "x" });
+  reply(workspace);
+  change({}, "1.3.0");
+  reply({ ...preview, title: "Update time · 1.3.0" });
+  reply({ diff: "d", error: null, moves: "", undo: "", unchanged: true });
+  reply(workspace);
+  assert.equal(
+    $("lastText").textContent,
+    "Nothing changed. Last change: Update time · 1.1.0",
+  );
 });
 
 test("only Available omits the group count for empty and populated lists", () => {
@@ -434,13 +849,6 @@ test("header and Info open the current documentation only on click", () => {
 
 function detailsPanel() {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("installed").classList = { toggle() {} };
   $("filter").value = "";
@@ -470,6 +878,99 @@ function detailsPanel() {
   });
   return { ctx, $, sent, row, finish };
 }
+
+function changingPanel() {
+  const page = detailsPanel();
+  const { ctx, $, sent, finish } = page;
+  ctx.setTimeout = ctx.clearTimeout = () => {};
+  ctx.options = () => {};
+  $("scope").value = "";
+  const row = (name, version = "1.0.0") => {
+    const dep = { name, key: name, version, member: "app", kind: "normal", features: [] };
+    return { ...dep, registry: false, refs: [{ ...dep, registry: false }] };
+  };
+  const workspace = (version) => ({
+    members: { app: "app/Cargo.toml" },
+    deps: ["sun", "tide"].flatMap((name) => row(name, version).refs),
+    workspaceDeps: [],
+    transitive: [],
+    audit: {},
+  });
+  const start = (quick = true) => {
+    ctx.previewDependency(row("sun"), row("sun").refs[0], false, {
+      destination: "member",
+      members: ["app"],
+      version: "1.1.0",
+    });
+    finish({ preview: "diff", token: "a", quick });
+    if (!quick) ctx.reviewMessage("review:apply:a");
+    assert.equal(sent.at(-1).op, "apply");
+  };
+  const applied = { diff: "the diff", error: null, moves: "", undo: "" };
+  const selected = () => {
+    const get = "selection && [selection.name, selection.refs[0].version].join(' ')";
+    return runInNewContext(get, ctx);
+  };
+  return { ...page, row, workspace, start, applied, selected };
+}
+
+test("the reload after a change keeps what was picked meanwhile", () => {
+  for (const [pick, expected] of [
+    [() => {}, "sun 1.1.0"],
+    [({ ctx, row }) => ctx.choose(row("tide")), "tide 1.0.0"],
+    [({ $ }) => $("scope").onchange(), null],
+    [({ $ }) => $("query").oninput({ isComposing: true }), null],
+    // Text that leaves the selection alone is not a pick.
+    [({ $ }) => $("filter").oninput(), "sun 1.1.0"],
+  ]) {
+    const page = changingPanel();
+    page.ctx.choose(page.row("sun"));
+    page.start();
+    page.finish(page.applied);
+    assert.equal(page.sent.at(-1).op, "workspace");
+    pick(page);
+    page.finish(page.workspace("1.1.0"));
+    assert.equal(page.selected(), expected, String(pick));
+  }
+});
+
+test("the diff of an earlier change goes with the next one", () => {
+  const reviewed = () => {
+    const page = changingPanel();
+    page.start(false);
+    page.finish(page.applied);
+    page.finish(page.workspace("1.1.0"));
+    assert.equal(page.$("diff").hidden, false);
+    assert.equal(page.$("empty").hidden, true);
+    return page;
+  };
+  for (const next of [
+    ({ finish }) => finish({ diff: "Restored", undone: true }),
+    ({ start, finish, applied }) => {
+      start();
+      finish(applied);
+    },
+  ]) {
+    const page = reviewed();
+    next(page);
+    assert.equal(page.$("diff").hidden, true, String(next));
+    assert.equal(page.$("empty").hidden, false, String(next));
+  }
+  const { $, start, finish, applied } = reviewed();
+  start();
+  finish({ ...applied, diff: "what failed", error: "resolver said no" });
+  assert.equal($("diff").hidden, false);
+  assert.equal($("diff").textContent, "what failed");
+});
+
+test("hiding an earlier diff leaves the selected crate on screen", () => {
+  const { ctx, $, row, start, finish, applied } = changingPanel();
+  ctx.choose(row("sun"));
+  start();
+  finish(applied);
+  assert.equal($("details").hidden, false);
+  assert.equal($("empty").hidden, true);
+});
 
 test("version labels include UTC dates without changing Cargo values", () => {
   const { ctx, $, sent } = detailsPanel();
@@ -624,13 +1125,6 @@ test("committing composed text starts one debounced search for moon", () => {
 
 test("Available shows search progress, errors, retry and the registry results", () => {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("query").value = "moon";
   $("list").scrollTop = 300;
@@ -668,13 +1162,6 @@ test("Available shows search progress, errors, retry and the registry results", 
 
 test("category pills immediately search the slug and clear on the next selection", () => {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   ctx.clearTimeout = () => {};
   ctx.request = (op, fields) => sent.push({ op, ...fields });
   $("query").focus = () => {};
@@ -721,13 +1208,6 @@ test("typed filters debounce, wait for a value and keep the original query for r
 
 test("combined filters work in either order and deduplicate terms", () => {
   const { ctx } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   const category = "development-tools::cargo-plugins";
   for (const query of [
     "category:" +
@@ -762,13 +1242,6 @@ test("incomplete filters never submit a partial search", () => {
 
 function scrollingPanel(query) {
   const { ctx, $, sent } = renderPanel();
-  runInNewContext(
-    readFileSync(
-      new URL("../../plugins/crates/web/catalog.js", import.meta.url),
-      "utf8",
-    ),
-    ctx,
-  );
   $("scope").value = ":workspace";
   $("query").value = query;
   const pane = $("list");

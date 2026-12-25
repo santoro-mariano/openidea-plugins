@@ -3,10 +3,32 @@ use openidea_plugin::{
     views::{View, ViewEvent, Viewport, Views},
 };
 
-#[derive(Default)]
 pub struct Panel {
-    pending: Option<changes::Plan>,
+    pending: Option<Pending>,
     sequence: u64,
+    /// The token the review dialog confirmed.
+    confirmed: Option<String>,
+}
+
+/// The previewed change and the reply that describes it, for the review dialog.
+struct Pending {
+    plan: changes::Plan,
+    review: Value,
+}
+
+impl Default for Panel {
+    fn default() -> Self {
+        // Tokens start from the clock, so a dialog that outlived an instance
+        // cannot confirm a plan of the next one.
+        let sequence = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_nanos() as u64);
+        Self {
+            pending: None,
+            sequence,
+            confirmed: None,
+        }
+    }
 }
 
 impl Plugin for Panel {
@@ -32,9 +54,19 @@ impl Views for Panel {
             }
             if let ViewEvent::Message(message) = event {
                 if message == "review:ready" {
-                    return host::post_view_message("crates", &message);
+                    let root = ctx.project().and_then(|project| project.root().ok());
+                    let review = self
+                        .pending
+                        .as_ref()
+                        .filter(|pending| root.is_some_and(|root| pending.plan.is_for(&root)))
+                        .map_or(&Value::Null, |pending| &pending.review);
+                    return host::post_view_message(view, &format!("review:data:{review}"))
+                        .or_else(|_| host::post_view_message("crates", "review:error"));
                 }
-                if message.starts_with("review:apply:") && message.len() <= 64 {
+                if let Some(token) = message.strip_prefix("review:apply:")
+                    && message.len() <= 64
+                {
+                    self.confirmed = Some(token.into());
                     host::post_view_message("crates", &message)?;
                     return host::post_view_message(view, "review:close");
                 }
@@ -45,10 +77,6 @@ impl Views for Panel {
             if view == "crates" && request.starts_with("review:") {
                 if request == "review:open" {
                     return host::reveal_view("cargo-review")
-                        .or_else(|_| host::post_view_message(view, "review:error"));
-                }
-                if request.starts_with("review:data:") {
-                    return host::post_view_message("cargo-review", &request)
                         .or_else(|_| host::post_view_message(view, "review:error"));
                 }
                 return Ok(());
@@ -85,12 +113,19 @@ mod changes;
 mod cooldown;
 use cooldown::Cooldown;
 mod registry;
+mod store;
 #[cfg(test)]
 mod tests;
 mod workspace;
 
+// For the benchmark alone. The mock host cannot change a file while a command runs, so
+// no benchmark that applies a change gets this far.
+#[doc(hidden)]
+pub use changes::altered_by_cargo;
+
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{SystemTime, UNIX_EPOCH};
 use workspace::Workspace;
 
 fn display_name(value: &str) -> Option<&str> {
@@ -107,17 +142,45 @@ fn explain(error: Error) -> String {
     }
 }
 
-fn cargo(project: &host::Project, args: &[String]) -> Outcome<openidea_plugin::ProcessOutput> {
-    let cmd = host::Command::new("cargo").args(args.iter().cloned());
-    let out = host::run_captured(&cmd, Some(project), None, None).map_err(explain)?;
-    if out.status != Some(0) {
-        return Err(if out.stderr.is_empty() {
-            "Cargo failed.".into()
-        } else {
-            out.stderr.chars().take(8000).collect()
-        });
+/// How a Cargo command failed, with what to tell the user.
+enum Failure {
+    /// Cargo ran to its end and returned an exit code other than zero.
+    Code(String),
+    /// Cargo ended without an exit code.
+    NoStatus(String),
+    /// The host could not run Cargo, or stopped it.
+    Host(String),
+}
+impl From<Failure> for String {
+    fn from(failure: Failure) -> Self {
+        let (Failure::Code(reason) | Failure::NoStatus(reason) | Failure::Host(reason)) = failure;
+        reason
     }
-    Ok(out)
+}
+
+fn cargo(
+    project: &host::Project,
+    args: &[String],
+) -> Result<openidea_plugin::ProcessOutput, Failure> {
+    let cmd = host::Command::new("cargo").args(args.iter().cloned());
+    #[cfg(test)]
+    tests::sync_out();
+    let out = host::run_captured(&cmd, Some(project), None, None);
+    #[cfg(test)]
+    tests::sync_in(args);
+    let out = out.map_err(|e| Failure::Host(explain(e)))?;
+    if out.status == Some(0) {
+        return Ok(out);
+    }
+    let reason = if out.stderr.is_empty() {
+        "Cargo failed.".into()
+    } else {
+        out.stderr.chars().take(8000).collect()
+    };
+    Err(match out.status {
+        Some(_) => Failure::Code(reason),
+        None => Failure::NoStatus(reason),
+    })
 }
 
 fn words(args: &[&str]) -> Vec<String> {
@@ -151,7 +214,6 @@ impl Panel {
         let _task = match op {
             "workspace" => Some(host::begin_task("Read Cargo workspace", true)),
             "preview" => Some(host::begin_task("Preview Cargo changes", true)),
-            "apply" => Some(host::begin_task("Apply Cargo changes", false)),
             "search" => Some(host::begin_task("Search crates.io", true)),
             "details" => Some(host::begin_task("Load crate details", true)),
             "updates" => Some(host::begin_task("Check crate updates", true)),
@@ -162,6 +224,7 @@ impl Panel {
                 let workspace = Workspace::load(&project)?;
                 let mut response = serde_json::to_value(&workspace).map_err(|e| e.to_string())?;
                 response["audit"] = json!(workspace.audit(&project));
+                response["canUndo"] = json!(changes::can_undo(&workspace));
                 match Cooldown::read() {
                     Ok(Some(policy)) => response["cooldown"] = json!(policy.label),
                     Err(error) => response["cooldown"] = json!(error),
@@ -171,18 +234,34 @@ impl Panel {
             }
             "preview" => {
                 self.pending = None;
-                self.sequence += 1;
-                let (plan, review) = changes::preview(&project, msg, self.sequence)?;
-                self.pending = Some(plan);
-                review
+                self.confirmed = None;
+                self.sequence = self.sequence.wrapping_add(1);
+                match changes::preview(&project, msg, self.sequence) {
+                    Ok((plan, review)) => {
+                        let reply = review.clone();
+                        self.pending = Some(Pending { plan, review });
+                        reply
+                    }
+                    // Still refused: the flag lets the page ask for the workspace change.
+                    Err(e) if e == changes::SHARED_REQUIREMENT => {
+                        serde_json::json!({"error":e,"sharedRequirement":true})
+                    }
+                    Err(e) => return Err(e),
+                }
             }
-            "apply" => self
-                .pending
-                .take()
-                .ok_or("Preview the changes again.")?
-                .apply(&project, &msg["token"])?,
+            "apply" => {
+                let confirmed = self.confirmed.take();
+                let Pending { plan, .. } = self.pending.take().ok_or(changes::EXPIRED)?;
+                let task = host::begin_task("Apply Cargo changes", false);
+                plan.apply(&project, &msg["token"], confirmed.as_deref(), &task)?
+            }
+            "undo" => {
+                let task = host::begin_task("Undo Cargo changes", false);
+                changes::undo(&project, &task)?
+            }
             "cancel" => {
                 self.pending = None;
+                self.confirmed = None;
                 json!({})
             }
             "search" => registry::search(serde_json::from_value(msg).map_err(|e| e.to_string())?)?,

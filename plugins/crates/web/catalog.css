@@ -863,6 +863,24 @@ dd {
 #primary {
   min-width: 82px;
 }
+.new.breaking {
+  color: light-dark(#8a5300, #f0b35f);
+}
+#lastChange {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+#lastChange[hidden] {
+  display: none;
+}
+#undo {
+  border: 0;
+  background: transparent;
+  color: var(--link);
+  font-weight: 600;
+  padding: 1px 6px;
+}
 #status {
   max-height: 5em;
   overflow: auto;

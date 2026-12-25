@@ -1,0 +1,9 @@
+{"name":"sample","vers":"0.7.5","deps":[],"cksum":"04820882ddaffeed23263f34073ac48c6df0775f5507f7c4bf8c0858430f65f3","features":{"default":["std"],"std":[],"extra":[]},"yanked":false}
+{"name":"sample","vers":"0.8.0","deps":[],"cksum":"72969c2c27cc94bc56b79a334be544f941c1545e97adc9e00cb4a84bc3ca202e","features":{"default":["std"],"std":[],"extra":[]},"yanked":false}
+{"name":"sample","vers":"1.0.0","deps":[],"cksum":"e6d256bbc26b755fbc125ad2cb309c4fb2c0c5de705801ad5de9f08001d785e8","features":{"default":["std"],"std":[],"extra":[]},"yanked":false}
+{"name":"sample","vers":"1.1.0","deps":[],"cksum":"cf6f6ca8a739a747009f0267494ec0fc7d0c2cef74cd4aa514b4168c27feba31","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}
+{"name":"sample","vers":"1.2.0","deps":[],"cksum":"8f4802d72e7bbc67d6eb843645352d563e585e4ea2545e9bd7e8719099191a3a","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}
+{"name":"sample","vers":"2.0.0","deps":[],"cksum":"8200009d29df47ed1118f456bbdee18149fb44b61934dd94dc21717861223e01","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}
+{"name":"sample","vers":"2.1.0","deps":[],"cksum":"731bd24d4612f0f7d319b2c75250e5b6c7a1869e08bf7e13336c5acaa8f0df7f","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}
+{"name":"sample","vers":"3.0.0-beta.1","deps":[],"cksum":"d9d652706c1b61cc95198230f3f211ab5920ad641f858c113a2d5ad62fa79459","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}
+{"name":"sample","vers":"3.0.0-beta.2","deps":[],"cksum":"a8adbded748d8101c768c71e52de92193671ab2919c33e1e40a8a5c2ff63bafb","features":{"default":["std"],"std":[],"extra":[],"late":[]},"yanked":false}

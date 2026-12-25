@@ -16,9 +16,11 @@ jobs:
         with:
           persist-credentials: false
       - run: cargo test --locked -p rust-crate-manager
-      - run: >-
-          node --test tools/panel/test-bridge.mjs tools/panel/test-catalog.mjs
-          tools/panel/test-review.mjs tools/panel/test-search.mjs
+      - run: |
+          node --version
+          node --test "tools/panel/test-*.mjs"
+      - run: cargo test --locked -p rust-crate-manager --bench panel
+      - run: node tools/panel/bench-crates.mjs --once
 
   profiler:
     name: Rust Profiler (${{ matrix.platform }})

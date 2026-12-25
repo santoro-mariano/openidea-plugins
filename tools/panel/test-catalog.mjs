@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
+import { loadPanel, panelSource } from "./crates-page.mjs";
 
 function model() {
   const code = readFileSync(
@@ -10,7 +11,7 @@ function model() {
   );
   return runInNewContext(
     code +
-      "\n({catalog,featureChoices,primaryAction,hasChanges,featureGroups,canEditInstalled,versionStatus,installChoices,dependencySource,sourceBadge})",
+      "\n({catalog,featureChoices,primaryAction,hasChanges,featureGroups,canEditInstalled,versionStatus,installChoices,dependencySource,sourceBadge,isBreaking})",
   );
 }
 const dep = {
@@ -139,7 +140,7 @@ test("empty details show a decorative crate and selection guidance", () => {
 test("only optional category pills follow the description before the tabs", () => {
   const web = new URL("../../plugins/crates/web/", import.meta.url);
   const html = readFileSync(new URL("index.html", web), "utf8");
-  const app = readFileSync(new URL("app.js", web), "utf8");
+  const app = panelSource();
   assert.match(
     html,
     /id="description"[^>]*><\/p>\s*<div id="categories" hidden><\/div>\s*<\/div>\s*<div id="headerBottom"/,
@@ -259,13 +260,9 @@ test("member scope hides Members and keyboard navigation skips it until All memb
     }),
   };
   const ctx = { $, window: {}, WORKSPACE: ":workspace", document };
-  const src = readFileSync(
-    new URL("../../plugins/crates/web/app.js", import.meta.url),
-    "utf8",
-  );
+  loadPanel(ctx);
   runInNewContext(
-    src +
-      `
+    `
     data.hasWorkspace=true;
     data.members={viewer:"apps/viewer/Cargo.toml",engine:"engine/Cargo.toml"};
     selection={name:"serde"};
@@ -505,8 +502,6 @@ test("each group pins its header and centers Update all without vertical offsets
 });
 
 test("the details icon follows the selected source and leaves member icons alone", () => {
-  const web = new URL("../../plugins/crates/web/", import.meta.url);
-  const src = readFileSync(new URL("app.js", web), "utf8");
   const fields = new Map();
   fields.set("query", new EventTarget());
   const $ = (id) => {
@@ -514,7 +509,7 @@ test("the details icon follows the selected source and leaves member icons alone
     return fields.get(id);
   };
   const ctx = { $, window: {} };
-  runInNewContext(src, ctx);
+  loadPanel(ctx);
   for (const [source, expected] of [
     [{ name: "available" }, "registryIcon"],
     [{ registry: false, git: true }, "gitIcon"],
@@ -669,4 +664,21 @@ test("update rows use oldest installed publication first, unknown dates last", (
       ["zulu", "charlie", "delta", "bravo", "alpha"],
     );
   }
+});
+
+test("an update is breaking on the same pairs the plugin calls another line", () => {
+  const { isBreaking } = model();
+  const lines = JSON.parse(
+    readFileSync(
+      new URL(
+        "../../plugins/crates/src/tests/version-lines.json",
+        import.meta.url,
+      ),
+      "utf8",
+    ),
+  );
+  for (const [from, to, same] of lines)
+    assert.equal(isBreaking(from, to), !same, `${from} ${to}`);
+  assert.equal(isBreaking("1.0.0, 2.0.0", "2.1.0"), true);
+  assert.equal(isBreaking(undefined, "2.0.0"), false);
 });

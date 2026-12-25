@@ -1,6 +1,6 @@
 RELEASE_PLZ ?= $(or $(wildcard target/release-tools/release-plz),release-plz)
 
-.PHONY: pio check check-versions release-prepare release-dry-run
+.PHONY: pio check check-versions release-prepare release-dry-run crates-flows
 
 pio: check-versions
 	cargo build --locked --release --target wasm32-wasip2 -p pio-assembly
@@ -16,10 +16,12 @@ pio: check-versions
 check: check-versions
 	python3 -m unittest discover -s tools
 	node --test tools/panel/test-*.mjs
+	node tools/panel/bench-crates.mjs --once
 	rustfmt --edition 2024 --check tools/panel/bridge.rs
 	cargo fmt --all --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
 	cargo test --locked --workspace
+	cargo test --locked -p rust-crate-manager --bench panel
 
 check-versions:
 	python3 tools/plugin_versions.py
@@ -67,3 +69,7 @@ electronics crates profiler: check-versions
 	cd plugins/$@ && zip -q - plugin.toml *.svg web/*.html web/*.css web/*.js $(panel_assets) dist/plugin.wasm dist/whats-new.md > ../../target/$@.oiplugin
 	zip -q -j target/$@.oiplugin LICENSE
 	unzip -t target/$@.oiplugin
+
+# Browser flows of the Crates page. Needs PLAYWRIGHT_CORE (the folder) and CHROME (the executable).
+crates-flows:
+	node tools/panel/flows-crates.mjs
