@@ -1967,7 +1967,8 @@ impl Plan {
 /// entries, each a section and a key. Cargo writes the whole file again, also when it
 /// has nothing to change there. An edit by hand that takes out a key or a header, or
 /// changes one of the entries or `[features]`, counts as Cargo's.
-fn altered_by_cargo(before: &str, after: &str, entries: &[[&str; 2]]) -> bool {
+#[doc(hidden)]
+pub fn altered_by_cargo(before: &str, after: &str, entries: &[[&str; 2]]) -> bool {
     // Cargo only writes text that parses.
     let (Ok(old), Ok(new)) = (parse(before), parse(after)) else {
         return false;

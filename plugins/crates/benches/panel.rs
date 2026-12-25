@@ -4,7 +4,7 @@ use openidea_plugin::{
     mock::MockHost,
     views::{ViewEvent, Views},
 };
-use rust_crate_manager::Panel;
+use rust_crate_manager::{Panel, altered_by_cargo};
 use serde_json::{Value, json};
 
 const MEMBERS: usize = 40;
@@ -780,6 +780,16 @@ fn apply_that_cannot_reach_the_version(c: &mut Criterion) {
     });
 }
 
+fn tell_an_edit_from_cargo(c: &mut Criterion) {
+    let project = project();
+    let (_, before) = &project.files[1];
+    let after = format!("# by hand\n{before}");
+    let altered = || altered_by_cargo(before, &after, &[["dependencies", "shared00"]]);
+    // So every comparison runs.
+    assert!(!altered());
+    c.bench_function("tell an edit from Cargo", |b| b.iter(altered));
+}
+
 criterion_group!(
     benches,
     load_workspace,
@@ -803,6 +813,7 @@ criterion_group!(
     failed_add_before_another,
     apply_beside_an_own_source,
     failed_apply,
-    apply_that_cannot_reach_the_version
+    apply_that_cannot_reach_the_version,
+    tell_an_edit_from_cargo
 );
 criterion_main!(benches);

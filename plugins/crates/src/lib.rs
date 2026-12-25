@@ -118,6 +118,11 @@ mod store;
 mod tests;
 mod workspace;
 
+// For the benchmark alone. The mock host cannot change a file while a command runs, so
+// no benchmark that applies a change gets this far.
+#[doc(hidden)]
+pub use changes::altered_by_cargo;
+
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{SystemTime, UNIX_EPOCH};
