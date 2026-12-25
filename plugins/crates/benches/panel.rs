@@ -240,6 +240,30 @@ fn preview_removal(c: &mut Criterion) {
     );
 }
 
+/// One `cargo remove` for each member. The declaration at the root is Cargo's to drop.
+fn preview_a_removal_from_every_member(c: &mut Criterion) {
+    let project = project();
+    let members: Vec<_> = (0..MEMBERS).map(|i| format!("member{i:02}")).collect();
+    let message = json!({"op":"preview","action":"remove","destination":"member","name":"shared00",
+        "members":members,"kind":"normal"});
+    c.bench_function("preview a removal from every member", |bencher| {
+        bencher.iter_batched(
+            || (host(&project), Panel::default()),
+            |(host, mut panel)| {
+                let reply = send(&host, &mut panel, &message);
+                assert!(reply["error"].is_null(), "{reply}");
+                let commands = reply["preview"].as_str().unwrap();
+                let removals = commands
+                    .lines()
+                    .filter(|line| line.starts_with("$ cargo remove shared00 -p member"));
+                assert_eq!(removals.count(), MEMBERS, "{reply}");
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// A breaking update of a shared crate: the requirement is rewritten.
 fn update() -> Value {
     json!({"op":"preview","action":"update","destination":"root","name":"shared00",
@@ -762,6 +786,7 @@ criterion_group!(
     load_workspace_without_the_dependency_graph,
     load_workspace_with_an_undo_record,
     preview_removal,
+    preview_a_removal_from_every_member,
     preview_update,
     preview_with_another_pin,
     preview_an_install_for_a_new_member,
