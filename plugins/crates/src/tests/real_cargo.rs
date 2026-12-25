@@ -4512,3 +4512,247 @@ fn real_cargo_a_change_passes_beside_an_edit_of_its_manifest() {
         assert!(text.contains("description = 'by hand'"), "{case}: {text}");
     }
 }
+
+/// Adds a comment to a file by hand.
+fn edit_by_hand(host: &MockHost, path: &str) {
+    let text = disk(host, path);
+    host.add_file(path, &format!("# by hand\n{text}"));
+}
+/// A hook that edits this file once, after the first command that changes files.
+fn edit_during(path: &'static str) -> impl Fn(&MockHost, &[String]) {
+    let edited = std::cell::Cell::new(false);
+    move |host, args| {
+        if args[0] != "metadata" && changes_files(args) && !edited.replace(true) {
+            edit_by_hand(host, path);
+        }
+    }
+}
+fn undo(f: &mut Fixture) {
+    call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
+}
+
+/// What `cargo remove` does to the root.
+#[derive(Clone, Copy, PartialEq)]
+enum Root {
+    Stays,
+    /// It loses an entry or a header.
+    Loses,
+    /// Only its line ends change.
+    Layout,
+}
+
+/// Cargo writes the root again on every removal, also when it takes nothing out.
+#[test]
+fn real_cargo_undo_takes_back_only_what_a_removal_altered() {
+    const ONE: &str = "sample = '1.0'\n";
+    const INHERITS: &str = "sample.workspace = true\n";
+    type Form = fn(&str) -> String;
+    let same: Form = |text| text.to_owned();
+    let crlf: Form = |text| text.replace('\n', "\r\n");
+    let open: Form = |text| text.trim_end().to_owned();
+    let cases = [
+        (
+            "still inherited",
+            ONE,
+            same,
+            INHERITS,
+            INHERITS,
+            Root::Stays,
+        ),
+        (
+            "own entries",
+            "early = '1.0'\n",
+            same,
+            ONE,
+            "early.workspace = true\n",
+            Root::Stays,
+        ),
+        (
+            "a profile in use",
+            "sample = '1.0'\n[profile.dev.package.sample]\nopt-level = 1\n",
+            same,
+            INHERITS,
+            INHERITS,
+            Root::Stays,
+        ),
+        ("the last use", ONE, same, INHERITS, "", Root::Loses),
+        ("an empty table", "", same, ONE, ONE, Root::Loses),
+        (
+            "another unused one",
+            "sample = '1.0'\nearly = '1.0'\n",
+            same,
+            INHERITS,
+            INHERITS,
+            Root::Loses,
+        ),
+        (
+            "a header",
+            "sample = '1.0'\n[profile]\n[profile.dev]\nopt-level = 1\n",
+            same,
+            INHERITS,
+            INHERITS,
+            Root::Loses,
+        ),
+        ("line endings", ONE, crlf, INHERITS, INHERITS, Root::Layout),
+        (
+            "line endings and a string",
+            "sample = '1.0'\n[workspace.metadata]\ntext = \"\"\"\none\ntwo\"\"\"\n",
+            crlf,
+            INHERITS,
+            INHERITS,
+            Root::Layout,
+        ),
+        (
+            "no last line end",
+            ONE,
+            open,
+            INHERITS,
+            INHERITS,
+            Root::Layout,
+        ),
+    ];
+    for (case, shared, form, a, b, root) in cases {
+        for run in ["no edit", "an edit", "a save over it"] {
+            let mut f = Setup {
+                shared,
+                a,
+                b,
+                ..Setup::default()
+            }
+            .build();
+            let old = form(&disk(&f.host, ROOT));
+            f.host.add_file(ROOT, &old);
+            let before = f.files();
+            f.after(move |host, args| {
+                if args[0] == "remove" && changes_files(args) {
+                    match run {
+                        "an edit" => edit_by_hand(host, ROOT),
+                        "a save over it" => host.add_file(ROOT, &format!("# by hand\n{old}")),
+                        _ => {}
+                    }
+                }
+            });
+            let result = f.change(member("remove", &["a"], ""));
+            assert!(result["error"].is_null(), "{case}, {run}: {result}");
+            assert_eq!(result["unchanged"], false, "{case}, {run}");
+            assert_eq!(result["undo"], "", "{case}, {run}");
+            let altered = match root {
+                Root::Stays => false,
+                Root::Loses => run != "a save over it",
+                Root::Layout => run == "no edit",
+            };
+            let diff = result["diff"].as_str().unwrap();
+            let shown = diff.contains("--- Cargo.toml");
+            assert_eq!(shown, altered, "{case}, {run}: {diff}");
+            let mut expected = before;
+            if !altered {
+                expected[0] = disk(&f.host, ROOT);
+                assert_eq!(expected[0].contains("# by hand"), run != "no edit");
+            }
+            undo(&mut f);
+            assert_eq!(f.files(), expected, "{case}, {run}");
+        }
+    }
+}
+
+/// A change that alters nothing leaves the Undo of the one before it, also when
+/// somebody edits a manifest meanwhile.
+#[test]
+fn real_cargo_nothing_to_change_keeps_the_undo_before() {
+    let pin = "sample = \"=1.1.0\"\n";
+    for (case, b, edited, altered) in [
+        ("elsewhere", pin, "a/Cargo.toml", false),
+        ("the root", pin, ROOT, false),
+        ("the same manifest", pin, "b/Cargo.toml", false),
+        ("no edit", pin, "", false),
+        ("quotes", "sample = '=1.1.0'\n", "", true),
+        (
+            "a feature list",
+            "[dependencies.sample]\nversion = \"=1.1.0\"\noptional = true\n",
+            "",
+            true,
+        ),
+    ] {
+        let mut f = Setup {
+            b,
+            c: "early = '1.0'\n",
+            lock: "1.1.0",
+            ..Setup::default()
+        }
+        .build();
+        let first = f.files();
+        let mut msg = member("upgrade", &["c"], "1.1.0");
+        msg["name"] = json!("early");
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{case}: {result}");
+        let second = f.files();
+        assert_ne!(second, first, "{case}");
+        if !edited.is_empty() {
+            f.after(edit_during(edited));
+        }
+        let result = f.change(member("add", &["b"], "1.1.0"));
+        assert!(result["error"].is_null(), "{case}: {result}");
+        assert_eq!(result["unchanged"], !altered, "{case}: {result}");
+        assert_eq!(result["undo"], "", "{case}");
+        assert_eq!(result["moves"], "", "{case}");
+        let diff = result["diff"].as_str().unwrap();
+        assert!(!diff.contains("by hand"), "{case}: {diff}");
+        let mut expected = if altered { second } else { first };
+        if let Some(place) = f.disk.paths.iter().position(|path| *path == edited) {
+            expected[place].insert_str(0, "# by hand\n");
+        }
+        undo(&mut f);
+        assert_eq!(f.files(), expected, "{case}");
+    }
+}
+
+/// An edit goes with the Undo only in a file that the change altered too.
+#[test]
+fn real_cargo_undo_keeps_an_edit_beside_each_change() {
+    const ONE: &str = "sample = '1.0'\n";
+    const INHERITS: &str = "sample.workspace = true\n";
+    const OPTIONAL: &str =
+        "sample = { version = '1.0', optional = true }\n[features]\nx = ['dep:sample']\n";
+    const A: &str = "a/Cargo.toml";
+    const B: &str = "b/Cargo.toml";
+    let all = json!({"action":"updateAll","scope":"","specs":["sample@1.0.0"]});
+    let moves = change_members(json!({"a":false,"b":true}));
+    let remove = member("remove", &["a"], "");
+    let upgrade = member("upgrade", &["a"], "1.1.0");
+    let update = shared("1.1.0");
+    for (case, root, a, msg, edited, altered) in [
+        ("removal", "", OPTIONAL, &remove, B, false),
+        ("removal", "", OPTIONAL, &remove, A, true),
+        ("upgrade", "", ONE, &upgrade, ROOT, false),
+        ("upgrade", "", ONE, &upgrade, A, true),
+        ("shared pin", PIN, INHERITS, &update, A, false),
+        ("shared pin", PIN, INHERITS, &update, ROOT, true),
+        ("lockfile only", ONE, INHERITS, &update, ROOT, false),
+        ("update all", ONE, INHERITS, &all, B, false),
+        ("membership", ONE, INHERITS, &moves, ROOT, false),
+        ("membership", ONE, INHERITS, &moves, B, true),
+    ] {
+        let mut f = Setup {
+            shared: root,
+            a,
+            ..Setup::default()
+        }
+        .build();
+        let mut expected = f.files();
+        f.after(edit_during(edited));
+        let result = f.change(msg.clone());
+        assert!(result["error"].is_null(), "{case}, {edited}: {result}");
+        assert_eq!(result["undo"], "", "{case}, {edited}");
+        let text = disk(&f.host, edited);
+        assert!(text.contains("# by hand"), "{case}, {edited}: {text}");
+        let diff = result["diff"].as_str().unwrap();
+        let shown = diff.contains(&format!("--- {edited}"));
+        assert_eq!(shown, altered, "{case}, {edited}: {diff}");
+        if !altered {
+            let place = f.disk.paths.iter().position(|path| *path == edited);
+            expected[place.unwrap()].insert_str(0, "# by hand\n");
+        }
+        undo(&mut f);
+        assert_eq!(f.files(), expected, "{case}, {edited}");
+    }
+}

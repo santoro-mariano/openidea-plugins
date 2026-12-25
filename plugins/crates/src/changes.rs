@@ -1,7 +1,7 @@
 use super::*;
 use serde::Deserialize;
 use std::cmp::Ordering;
-use toml_edit::{DocumentMut, InlineTable, Item};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, TableLike};
 use workspace::{
     Declaration, Dependency, LOCK, Locked, LockedVersions, REGISTRY, ROOT, admits, admitted,
     disk_text, inherits, locked, locked_anywhere, locked_versions, on_one_line, other_source_fits,
@@ -1603,8 +1603,17 @@ impl Plan {
                 }
             }
             self.settle(project, task, &mut cargos, &mut output)?;
-            let after = self.snapshot(project)?;
+            let mut after = self.snapshot(project)?;
             self.check(&after)?;
+            // An edit made meanwhile is no part of what the change did.
+            for (path, text) in &mut after {
+                if let Some(before) = self.before.get(path)
+                    && text != before
+                    && !self.altered(path, text)
+                {
+                    text.clone_from(before);
+                }
+            }
             Ok(after)
         })();
         let (after, error) = match result {
@@ -1855,12 +1864,22 @@ impl Plan {
             specs.is_ok_and(|specs| is_as_asked(&specs, &asked.slot, asked.spec.as_ref()))
         })
     }
-    /// Whether the change can write this manifest, itself or with a command.
-    fn may_write(&self, path: &String) -> bool {
-        self.edits.contains_key(path) || self.writes.values().flatten().any(|named| named == path)
+    /// Whether the change altered this file, whose text is now `after` and differs.
+    /// Otherwise someone edited it meanwhile.
+    fn altered(&self, path: &str, after: &str) -> bool {
+        if path == LOCK || self.edits.contains_key(path) {
+            return true;
+        }
+        if !self.writes.values().flatten().any(|named| named == path) {
+            return false;
+        }
+        let asked = self.asked.values().filter(|asked| asked.path == path);
+        let entries: Vec<_> = asked
+            .map(|Asked { slot, .. }| [slot.1.as_str(), slot.2.as_str()])
+            .collect();
+        altered_by_cargo(&self.before[path], after, &entries)
     }
-    /// Keeps what this apply changed, for one Undo. Another manifest that differs
-    /// was edited by hand meanwhile, so it is no part of it.
+    /// Keeps what this apply changed, for one Undo.
     fn keep(&self, after: &Files) -> String {
         let created = !self.before.contains_key(LOCK) && after.contains_key(LOCK);
         let saved = if created {
@@ -1871,7 +1890,7 @@ impl Plan {
                 .filter_map(|(path, after)| {
                     let before = self.before.get(path)?;
                     // The lockfile is kept even when unchanged: Undo refuses once it moves.
-                    (path == LOCK || before != after && self.may_write(path))
+                    (path == LOCK || before != after)
                         .then(|| (path.clone(), (before.clone(), after.clone())))
                 })
                 .collect();
@@ -1942,6 +1961,39 @@ impl Plan {
         }
         Ok(files)
     }
+}
+
+/// Whether Cargo altered a manifest whose text differs after its commands for these
+/// entries, each a section and a key. Cargo writes the whole file again, also when it
+/// has nothing to change there. An edit by hand that takes out a key or a header, or
+/// changes one of the entries or `[features]`, counts as Cargo's.
+fn altered_by_cargo(before: &str, after: &str, entries: &[[&str; 2]]) -> bool {
+    // Cargo only writes text that parses.
+    let (Ok(old), Ok(new)) = (parse(before), parse(after)) else {
+        return false;
+    };
+    let features = |doc: &DocumentMut| doc.get("features").map(Item::to_string);
+    let entry = |doc: &DocumentMut, [section, key]: [&str; 2]| {
+        Some(doc.get(section)?.get(key)?.to_string())
+    };
+    // The first is a file in which Cargo changed only the layout, as its line ends.
+    old.to_string() == after
+        || loses(old.as_table(), new.as_table())
+        || features(&old) != features(&new)
+        || entries.iter().any(|&e| entry(&old, e) != entry(&new, e))
+}
+/// Whether a key or a header of `old` is gone in `new`, at any depth.
+fn loses(old: &dyn TableLike, new: &dyn TableLike) -> bool {
+    old.iter().any(|(key, was)| {
+        let Some(now) = new.get(key) else {
+            return true;
+        };
+        let implicit = |item: &Item| item.as_table().map(Table::is_implicit);
+        implicit(was) == Some(false) && implicit(now) == Some(true)
+            || was
+                .as_table_like()
+                .is_some_and(|was| now.as_table_like().is_none_or(|now| loses(was, now)))
+    })
 }
 
 /// One `=`, `^` or `~` requirement. Lists, wildcards and ranges open the review.
@@ -2867,5 +2919,105 @@ mod tests {
         assert!(!quick(declares(&[ROOT, "a/Cargo.toml"], vec![])), "both");
         let command = words(&["update", "-p", "sample"]);
         assert!(!quick(declares(&[ROOT], vec![command])), "a command");
+    }
+
+    #[test]
+    fn an_edit_by_hand_is_told_from_cargos() {
+        const MANIFEST: &str = "[package]\nname = 'a'\n\n[a.b]\nx = 1\n\n[dependencies]\nsample = '1.0'\nother = { version = '1.0', optional = true }\n\n[features]\nf = [\n  'other',\n]\n";
+        const TEXT: &str = "[package.metadata]\ntext = \"\"\"\none\ntwo\"\"\"\n";
+        let swap = |old: &str, new: &str| {
+            assert!(MANIFEST.contains(old), "{old}");
+            MANIFEST.replacen(old, new, 1)
+        };
+        let commented = |text: &str| format!("# by hand\n{text}");
+        let crlf = |text: &str| text.replace('\n', "\r\n");
+        let same = || MANIFEST.to_owned();
+        let open = || MANIFEST.trim_end().to_owned();
+        let above = format!("[a]\n{MANIFEST}");
+        let empty = format!("{MANIFEST}[empty]\n");
+        let with_text = format!("{MANIFEST}{TEXT}");
+        // Cargo keeps the line ends inside a string.
+        let kept = format!(
+            "{MANIFEST}{}",
+            TEXT.replace("one\n", "one\r\n")
+                .replace("\"\"\"\no", "\"\"\"\r\no")
+        );
+        for (case, before, after, altered) in [
+            ("a comment", same(), commented(MANIFEST), false),
+            (
+                "another entry",
+                same(),
+                swap("other =", "new = '1.0'\nother ="),
+                false,
+            ),
+            ("an empty table", same(), empty.clone(), false),
+            ("another value", same(), swap("x = 1", "x = 2"), false),
+            (
+                "a comment in CRLF",
+                crlf(MANIFEST),
+                crlf(&commented(MANIFEST)),
+                false,
+            ),
+            ("LF to CRLF", same(), crlf(MANIFEST), false),
+            (
+                "CRLF to LF and a comment",
+                crlf(MANIFEST),
+                commented(MANIFEST),
+                false,
+            ),
+            (
+                "a line end and a comment",
+                open(),
+                commented(MANIFEST),
+                false,
+            ),
+            ("unreadable before", "[".into(), same(), false),
+            ("unreadable after", same(), "[".into(), false),
+            (
+                "the entry",
+                same(),
+                swap("sample = '1.0'", "sample = '=1.1.0'"),
+                true,
+            ),
+            ("a new entry", swap("sample = '1.0'\n", ""), same(), true),
+            (
+                "the features",
+                same(),
+                swap("  'other',\n", "  'other',\n  'x',\n"),
+                true,
+            ),
+            (
+                "new features",
+                swap("\n[features]\nf = [\n  'other',\n]\n", ""),
+                same(),
+                true,
+            ),
+            ("a table gone", empty.clone(), same(), true),
+            (
+                "a nested key gone",
+                swap("x = 1", "x = 1\ny = 2"),
+                same(),
+                true,
+            ),
+            (
+                "a key of an inline table gone",
+                same(),
+                swap(", optional = true", ""),
+                true,
+            ),
+            ("a header gone", above.clone(), same(), true),
+            (
+                "a table to a value",
+                format!("top = 1\n{empty}"),
+                format!("empty = 1\ntop = 1\n{MANIFEST}"),
+                true,
+            ),
+            ("CRLF to LF", crlf(MANIFEST), same(), true),
+            ("CRLF to LF and a string", crlf(&with_text), kept, true),
+            ("a last line end", open(), same(), true),
+        ] {
+            let result = altered_by_cargo(&before, &after, &[["dependencies", "sample"]]);
+            assert_eq!(result, altered, "{case}");
+        }
     }
 }
