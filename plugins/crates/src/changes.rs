@@ -1745,7 +1745,12 @@ impl Plan {
                     .is_ok_and(|text| requires(&text, kind, &self.name, requirement))
             })
     }
-    /// Keeps what this apply changed, for one Undo.
+    /// Whether the change can write this manifest, itself or with a command.
+    fn may_write(&self, path: &String) -> bool {
+        self.edits.contains_key(path) || self.writes.values().flatten().any(|named| named == path)
+    }
+    /// Keeps what this apply changed, for one Undo. Another manifest that differs
+    /// was edited by hand meanwhile, so it is no part of it.
     fn keep(&self, after: &Files) -> String {
         let created = !self.before.contains_key(LOCK) && after.contains_key(LOCK);
         let saved = if created {
@@ -1756,7 +1761,7 @@ impl Plan {
                 .filter_map(|(path, after)| {
                     let before = self.before.get(path)?;
                     // The lockfile is kept even when unchanged: Undo refuses once it moves.
-                    (before != after || path == LOCK)
+                    (path == LOCK || before != after && self.may_write(path))
                         .then(|| (path.clone(), (before.clone(), after.clone())))
                 })
                 .collect();

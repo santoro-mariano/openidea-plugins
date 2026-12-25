@@ -3969,3 +3969,31 @@ fn real_cargo_an_unreadable_file_at_the_end_restores_the_others() {
     );
     assert_eq!(result["undo"], "Undo is not offered: the change failed.");
 }
+
+/// The change never writes `b`, so an edit there is no part of it. A later one
+/// does not stand in the way of Undo either.
+#[test]
+fn real_cargo_undo_leaves_an_edit_of_another_manifest() {
+    for later in ["", "# later\n"] {
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            b: "sample = '1.0'\n",
+            ..Setup::default()
+        }
+        .build();
+        let mut expected = f.files();
+        expected[2].push_str(&format!("# by hand\n{later}"));
+        f.after(|host, args| {
+            if args[0] == "add" && changes_files(args) {
+                let text = disk(host, "b/Cargo.toml");
+                host.add_file("b/Cargo.toml", &format!("{text}# by hand\n"));
+            }
+        });
+        let result = f.change(member("upgrade", &["a"], "2.0.0"));
+        assert!(result["error"].is_null(), "{result}");
+        assert_eq!(result["undo"], "");
+        f.append("b/Cargo.toml", later);
+        call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
+        assert_eq!(f.files(), expected, "{later}");
+    }
+}
