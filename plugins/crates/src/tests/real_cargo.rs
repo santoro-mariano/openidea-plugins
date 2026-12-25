@@ -4030,28 +4030,31 @@ fn real_cargo_undo_leaves_an_edit_of_another_manifest() {
     }
 }
 
-/// Cargo gives `a` its new requirement, and then an editor saves an older text.
+/// Cargo gives both members their new requirement, and then an editor saves an
+/// older text over one of them.
 #[test]
 fn real_cargo_a_save_over_the_new_requirement_fails() {
-    let mut f = Setup {
-        a: "sample = '1.0'\n",
-        ..Setup::default()
-    }
-    .build();
-    let before = f.files();
-    let old = disk(&f.host, "a/Cargo.toml");
-    f.after(move |host, args| {
-        if args[0] == "add" && changes_files(args) {
-            host.add_file("a/Cargo.toml", &format!("{old}# by hand\n"));
+    for path in ["a/Cargo.toml", "b/Cargo.toml"] {
+        let mut f = Setup {
+            a: "sample = '1.0'\n",
+            b: "sample = '1.0'\n",
+            ..Setup::default()
         }
-    });
-    let result = f.change(member("upgrade", &["a"], "1.1.0"));
-    assert_eq!(
-        result["error"], "a/Cargo.toml changed during apply",
-        "{result}"
-    );
-    assert_eq!(result["undo"], "Undo is not offered: the change failed.");
-    assert_eq!(f.files(), before);
+        .build();
+        let before = f.files();
+        let old = disk(&f.host, path);
+        f.after(move |host, args| {
+            let last = args[0] == "add" && args.last().unwrap() == "b";
+            if last && changes_files(args) {
+                host.add_file(path, &format!("{old}# by hand\n"));
+            }
+        });
+        let result = f.change(member("upgrade", &["a", "b"], "1.1.0"));
+        let error = format!("{path} changed during apply");
+        assert_eq!(result["error"], error, "{result}");
+        assert_eq!(result["undo"], "Undo is not offered: the change failed.");
+        assert_eq!(f.files(), before, "{path}");
+    }
 }
 
 /// The forms of an entry that Cargo writes are no save over it.
