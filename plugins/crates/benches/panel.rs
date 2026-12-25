@@ -539,6 +539,25 @@ fn apply_and_undo(c: &mut Criterion) {
     });
 }
 
+/// Every member inherits the crate, so the check at the end reads all manifests.
+fn apply_a_shared_removal(c: &mut Criterion) {
+    let project = project();
+    let message = json!({"op":"preview","action":"remove","destination":"root","name":"shared00",
+        "members":[],"kind":"normal"});
+    c.bench_function("apply a shared removal", |bencher| {
+        bencher.iter_batched(
+            || planned(&project, &message),
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert!(applied["error"].is_null(), "{applied}");
+                assert_eq!(applied["unchanged"], false);
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// The graph has the new version once the change is done, so every member that
 /// inherits the crate is compared and named.
 fn apply_that_moves_the_members(c: &mut Criterion) {
@@ -753,6 +772,7 @@ criterion_group!(
     preview_an_inherit_that_cargo_resolves,
     preview_update_all,
     apply_and_undo,
+    apply_a_shared_removal,
     apply_that_moves_the_members,
     update_two_pins,
     failed_add_before_another,
