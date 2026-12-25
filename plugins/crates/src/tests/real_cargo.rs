@@ -3910,3 +3910,36 @@ fn real_cargo_adds_no_crate_that_a_member_lost() {
         }
     }
 }
+
+/// Only the requirement it was asked to write says that a failed add did its work.
+#[test]
+fn real_cargo_a_failed_add_counts_unless_it_wrote_its_requirement() {
+    for (case, a, lock, by_hand) in [
+        ("an edit by hand", "sample = '1.0'\n", "1.0.0", true),
+        ("there already", "sample = '1.1.0'\n", "1.1.0", false),
+    ] {
+        let mut f = Setup {
+            a,
+            b: "sample = '1.0'\n",
+            lock,
+            ..Setup::default()
+        }
+        .build();
+        let before = f.files();
+        f.fail_add_for("a");
+        f.after(move |host, args| {
+            if by_hand && args[0] == "add" && changes_files(args) {
+                let text = disk(host, "a/Cargo.toml");
+                host.add_file("a/Cargo.toml", &format!("{text}# by hand\n"));
+            }
+        });
+        let result = f.change(member("upgrade", &["a", "b"], "1.1.0"));
+        let reason = result["error"].as_str().unwrap_or_default();
+        assert!(reason.contains("the second add failed"), "{case}: {result}");
+        assert_eq!(
+            result["undo"], "Undo is not offered: the change failed.",
+            "{case}"
+        );
+        assert_eq!(f.files(), before, "{case}");
+    }
+}

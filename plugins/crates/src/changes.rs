@@ -19,6 +19,9 @@ pub struct Plan {
     commands: Vec<Vec<String>>,
     /// The manifests each `cargo add` or `cargo remove` may write, by its place in `commands`.
     writes: BTreeMap<usize, Vec<String>>,
+    /// The section kind and the requirement that a `cargo add` newly gives an
+    /// entry, by its place in `commands`.
+    asked: BTreeMap<usize, (String, String)>,
     /// Entries of one crate get a new requirement. Cargo may lock another version
     /// that it admits, and of several `cargo add` only the last has to resolve.
     requirements: bool,
@@ -159,6 +162,8 @@ impl Change {
 struct Add {
     manifest: String,
     cmd: Vec<String>,
+    kind: String,
+    requirement: String,
     /// The entry has this requirement already, so the command may write nothing.
     holds: bool,
 }
@@ -196,7 +201,9 @@ impl Add {
         Self {
             manifest: info.members[member].clone(),
             cmd,
+            kind: r.kind.clone(),
             holds: d.is_some_and(|d| same_requirement(&d.req, &requirement)),
+            requirement,
         }
     }
     /// Writes `requirement` to the entry and keeps the rest of it.
@@ -209,6 +216,8 @@ impl Add {
         Self {
             manifest: info.members[&d.member].clone(),
             cmd,
+            kind: d.kind.clone(),
+            requirement: requirement.into(),
             holds: false,
         }
     }
@@ -1452,10 +1461,15 @@ impl Plan {
     }
     /// Queues the commands. One that may write nothing runs first, while the old
     /// requirements still resolve: after another it could fail and prove nothing.
+    /// It is not in `asked`, since its requirement is no sign that it ran.
     fn add_all(&mut self, mut adds: Vec<Add>) {
         adds.sort_by_key(|add| !add.holds);
         for add in adds {
-            self.writes.insert(self.commands.len(), vec![add.manifest]);
+            let place = self.commands.len();
+            self.writes.insert(place, vec![add.manifest]);
+            if !add.holds {
+                self.asked.insert(place, (add.kind, add.requirement));
+            }
             self.commands.push(add.cmd);
         }
     }
@@ -1514,15 +1528,11 @@ impl Plan {
                         .flatten()
                         .map(String::as_str),
                 );
-                let step = self
-                    .unfinished(place)
-                    .map(|path| (path, disk_text(project, path)));
-                match (run(project, cmd, task), step) {
-                    (Ok(text), _) => output.push_str(&text),
+                match run(project, cmd, task) {
+                    Ok(text) => output.push_str(&text),
                     // It wrote its requirement; the ones still to come may block it.
-                    (Err(Failure::Code(_)), Some((path, Ok(before))))
-                        if disk_text(project, path).is_ok_and(|now| now != before) => {}
-                    (Err(failure), _) => return Err(failure.into()),
+                    Err(Failure::Code(_)) if self.wrote_unfinished(project, place) => {}
+                    Err(failure) => return Err(failure.into()),
                 }
             }
             self.settle(project, task, &mut cargos, &mut output)
@@ -1720,17 +1730,20 @@ impl Plan {
         }
         Ok(())
     }
-    /// The manifest of a `cargo add` that may fail to resolve, because a later
-    /// one still has to change its own requirement of the same crate.
-    fn unfinished(&self, place: usize) -> Option<&String> {
+    /// Whether a `cargo add` that failed did its work: its entry has the new
+    /// requirement, and a later one still has to change its own requirement of the
+    /// same crate. A changed file is no proof, since a hand edit changes it too.
+    fn wrote_unfinished(&self, project: &host::Project, place: usize) -> bool {
         let is_add = |cmd: &Vec<String>| cmd[0] == "add";
-        if !self.requirements
-            || !is_add(&self.commands[place])
-            || !self.commands[place + 1..].iter().any(is_add)
-        {
-            return None;
+        if !self.requirements || !self.commands[place + 1..].iter().any(is_add) {
+            return false;
         }
-        self.writes.get(&place)?.first()
+        let path = self.writes.get(&place).and_then(|paths| paths.first());
+        path.zip(self.asked.get(&place))
+            .is_some_and(|(path, (kind, requirement))| {
+                disk_text(project, path)
+                    .is_ok_and(|text| requires(&text, kind, &self.name, requirement))
+            })
     }
     /// Keeps what this apply changed, for one Undo.
     fn keep(&self, after: &Files) -> String {
@@ -1835,6 +1848,17 @@ fn new_requirement(requirement: &str, version: &str) -> Outcome<Option<String>> 
 fn same_requirement(a: &str, b: &str) -> bool {
     let parse = semver::VersionReq::parse;
     matches!((parse(a), parse(b)), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Whether the manifest has this requirement for its own entry of the crate. One
+/// that cannot be read has none.
+fn requires(manifest: &str, kind: &str, name: &str, requirement: &str) -> bool {
+    let (Ok(doc), Ok(section)) = (parse(manifest), section(kind)) else {
+        return false;
+    };
+    let entry = doc.get(section).and_then(|entries| entries.get(name));
+    let written = entry.and_then(|e| e.as_str().or_else(|| e.get("version")?.as_str()));
+    written.is_some_and(|written| same_requirement(written, requirement))
 }
 
 /// The pin a rewritten requirement keeps: `=` or `~`, and nothing for the rest.
