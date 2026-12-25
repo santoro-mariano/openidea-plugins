@@ -577,9 +577,12 @@ fn apply_that_moves_the_members(c: &mut Criterion) {
 
 /// One `cargo add` for each pin, then the check of the lockfile. The mock cannot
 /// change a file while a command runs, so neither command fails here, and the
-/// lockfile has the result from the start.
+/// lockfile and both manifests have the result from the start.
 fn update_two_pins(c: &mut Criterion) {
     let mut project = pinned();
+    for (_, manifest) in &mut project.files[1..3] {
+        *manifest = manifest.replace("pinned = \"=1.0.0\"", "pinned = \"=1.1.0\"");
+    }
     let (_, lock) = project.files.last_mut().unwrap();
     *lock = lock
         .replacen("[\"shared00\",", "[\"pinned\", \"shared00\",", 2)
@@ -644,7 +647,8 @@ fn failed_add_before_another(c: &mut Criterion) {
 }
 
 /// The member has the crate from crates.io and from a repository, and a patch
-/// supplies the first one. Both packages fit, so their sources are compared.
+/// supplies the first one. Both packages fit, so their sources are compared. The
+/// manifest has the new requirement from the start, as the mock writes none.
 fn apply_beside_an_own_source(c: &mut Criterion) {
     let own = "git+https://example.com/own";
     let patch = "git+https://example.com/patch";
@@ -652,7 +656,7 @@ fn apply_beside_an_own_source(c: &mut Criterion) {
     let (_, root) = &mut project.files[0];
     root.push_str("\n[patch.crates-io]\nshared00 = { git = \"https://example.com/patch\" }\n");
     let (_, manifest) = &mut project.files[1];
-    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"1\"");
+    *manifest = manifest.replace("shared00.workspace = true", "shared00 = \"1.1.0\"");
     manifest.push_str(
         "\n[dev-dependencies]\nmine = { package = \"shared00\", git = \"https://example.com/own\" }\n",
     );

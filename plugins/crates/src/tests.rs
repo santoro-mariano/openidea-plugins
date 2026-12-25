@@ -142,6 +142,7 @@ mod editor;
 mod quick;
 mod real_cargo;
 mod undo;
+use real_cargo::Fixture;
 pub use real_cargo::{sync_in, sync_out};
 
 const ROOT_TEXT: &str = "[workspace]\r\nmembers=['a','b']\r\n[workspace.dependencies]\r\nsample='1'\r\nunused={git='https://example.org'}\r\n";
@@ -1046,11 +1047,10 @@ fn member_update_past_the_requirement() {
         assert_eq!(err, expected);
     }
 
-    let h = with("[dev-dependencies]\nsample='1'\n", "kind", "dev");
-    let mut p = Panel::default();
-    let plan = preview(&h, &mut p, update("dev")).unwrap();
+    let mut f = Fixture::with_fake_cargo(with("[dev-dependencies]\nsample='1'\n", "kind", "dev"));
+    let plan = preview(&f.host, &mut f.panel, update("dev")).unwrap();
     assert_eq!(
-        h.process_runs().last().unwrap().args,
+        f.host.process_runs().last().unwrap().args,
         ["add", "sample@2.0.0", "--dev", "-p", "a", "--dry-run"]
     );
     assert!(
@@ -1061,7 +1061,7 @@ fn member_update_past_the_requirement() {
     );
     // The fake Cargo resolves nothing, so the chosen version is not locked.
     assert_eq!(
-        apply(&h, &mut p, &plan).unwrap()["error"],
+        apply(&f.host, &mut f.panel, &plan).unwrap()["error"],
         "Cargo locked no sample version compatible with 2.0.0."
     );
 }

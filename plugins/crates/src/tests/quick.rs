@@ -621,18 +621,19 @@ fn a_change_names_the_members_it_moves() {
             lock.push_str(&util(&format!("sample {version}")));
         }
         h.add_file(LOCK, &lock);
-        let mut p = Panel::default();
-        let plan = preview(&h, &mut p, msg).unwrap();
+        let alone = msg["action"] == "upgrade" && moves.is_empty();
+        let mut f = Fixture::with_fake_cargo(h);
+        let plan = preview(&f.host, &mut f.panel, msg).unwrap();
         assert_eq!(plan["quick"], expected_quick, "{plan}");
         let summary = plan["summary"].as_str().unwrap();
         assert!(summary.ends_with(moves), "{plan}");
-        let reply = apply(&h, &mut p, &plan).unwrap();
+        let reply = apply(&f.host, &mut f.panel, &plan).unwrap();
         assert!(reply["error"].is_null(), "{reply}");
         // The fake Cargo gives the same versions after the change. When no file
-        // changed, nobody looks.
+        // changed, or nothing else uses the crate, nobody looks.
         assert_eq!(reply["moves"], "");
-        let looks = reply["unchanged"] == false;
-        assert_eq!(loads(&h), 1 + usize::from(looks), "{reply}");
+        let looks = reply["unchanged"] == false && !alone;
+        assert_eq!(loads(&f.host), 1 + usize::from(looks), "{reply}");
     }
 }
 
@@ -676,9 +677,7 @@ fn an_install_the_lockfile_does_not_show_fails() {
     ] {
         let h = World::default().build();
         h.add_file(LOCK, &lock);
-        let mut p = Panel::default();
-        let plan = preview(&h, &mut p, change("add", &["b"], "1.1.0")).unwrap();
-        let reply = apply(&h, &mut p, &plan).unwrap();
+        let reply = Fixture::with_fake_cargo(h).change(change("add", &["b"], "1.1.0"));
         assert_eq!(reply["error"], error, "{lock}");
     }
 }
@@ -1306,9 +1305,7 @@ fn an_install_can_come_from_a_patch() {
     ] {
         let h = World::default().build();
         h.add_file(LOCK, &lock);
-        let mut p = Panel::default();
-        let plan = preview(&h, &mut p, change("add", &["b"], "1.1.0")).unwrap();
-        let reply = apply(&h, &mut p, &plan).unwrap();
+        let reply = Fixture::with_fake_cargo(h).change(change("add", &["b"], "1.1.0"));
         assert_eq!(reply["error"], error, "{case}");
     }
 }

@@ -58,9 +58,9 @@ fn run_cargo(dir: &Path, args: &[String], offline: bool) -> ProcessOutput {
     }
 }
 
-struct Fixture {
-    host: Rc<MockHost>,
-    panel: Panel,
+pub struct Fixture {
+    pub host: Rc<MockHost>,
+    pub panel: Panel,
     disk: Rc<Disk>,
     _tmp: TempDir,
 }
@@ -289,7 +289,39 @@ fn changes_files(args: &[String]) -> bool {
 }
 
 impl Fixture {
-    fn change(&mut self, msg: Value) -> Value {
+    /// A mock with a Cargo of its own, which now writes the requirement of each
+    /// `cargo add` as the member's only entry.
+    pub fn with_fake_cargo(host: MockHost) -> Self {
+        let tmp = TempDir::new().unwrap();
+        let host = Rc::new(host);
+        let write = |host: &MockHost, args: &[String]| {
+            if args[0] == "add" && changes_files(args) {
+                let (name, requirement) = args[1].split_once('@').unwrap();
+                let dev = args.iter().any(|a| a == "--dev");
+                let section = if dev {
+                    "dev-dependencies"
+                } else {
+                    "dependencies"
+                };
+                let text = format!("[{section}]\n{name} = \"{requirement}\"\n");
+                host.add_file(&format!("{}/Cargo.toml", args.last().unwrap()), &text);
+            }
+        };
+        let disk = Rc::new(Disk {
+            host: host.clone(),
+            dir: tmp.path().into(),
+            paths: vec![],
+            after: RefCell::new(Box::new(write)),
+        });
+        DISK.set(Some(disk.clone()));
+        Self {
+            host,
+            panel: Panel::default(),
+            disk,
+            _tmp: tmp,
+        }
+    }
+    pub fn change(&mut self, msg: Value) -> Value {
         let plan = preview(&self.host, &mut self.panel, msg).unwrap();
         apply(&self.host, &mut self.panel, &plan).unwrap()
     }
@@ -3996,4 +4028,134 @@ fn real_cargo_undo_leaves_an_edit_of_another_manifest() {
         call(&f.host, &mut f.panel, json!({"op":"undo"})).unwrap();
         assert_eq!(f.files(), expected, "{later}");
     }
+}
+
+/// Cargo gives `a` its new requirement, and then an editor saves an older text.
+#[test]
+fn real_cargo_a_save_over_the_new_requirement_fails() {
+    let mut f = Setup {
+        a: "sample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    let before = f.files();
+    let old = disk(&f.host, "a/Cargo.toml");
+    f.after(move |host, args| {
+        if args[0] == "add" && changes_files(args) {
+            host.add_file("a/Cargo.toml", &format!("{old}# by hand\n"));
+        }
+    });
+    let result = f.change(member("upgrade", &["a"], "1.1.0"));
+    assert_eq!(
+        result["error"], "a/Cargo.toml changed during apply",
+        "{result}"
+    );
+    assert_eq!(result["undo"], "Undo is not offered: the change failed.");
+    assert_eq!(f.files(), before);
+}
+
+/// The forms of an entry that Cargo writes are no save over it.
+#[test]
+fn real_cargo_a_requirement_counts_in_every_form() {
+    let configure = |version: &str, kind: &str| {
+        let mut msg = member("add", &["a"], version);
+        msg["features"] = json!(["extra"]);
+        msg["kind"] = json!(kind);
+        msg
+    };
+    let upgrade = |kind: &str| {
+        let mut msg = member("upgrade", &["a"], "1.1.0");
+        msg["kind"] = json!(kind);
+        msg
+    };
+    for (a, lock, msg, section, expected) in [
+        // Only features.
+        (
+            "sample = '~1.0'\n",
+            "1.0.0",
+            configure("", "normal"),
+            "dependencies",
+            "~1.0",
+        ),
+        // Features beside a requirement that is there already.
+        (
+            "sample = '=1.1.0'\n",
+            "1.1.0",
+            configure("1.1.0", "normal"),
+            "dependencies",
+            "=1.1.0",
+        ),
+        (
+            "sample = '=1.0.0'\n",
+            "1.0.0",
+            upgrade("normal"),
+            "dependencies",
+            "=1.1.0",
+        ),
+        (
+            "sample = { version = '~1.0', features = ['extra'] }\n",
+            "1.0.0",
+            upgrade("normal"),
+            "dependencies",
+            "~1.1.0",
+        ),
+        (
+            "sample.version = '1.0'\n",
+            "1.0.0",
+            upgrade("normal"),
+            "dependencies",
+            "1.1.0",
+        ),
+        (
+            "[dependencies.sample]\nversion = '1.0'\n",
+            "1.0.0",
+            upgrade("normal"),
+            "dependencies",
+            "1.1.0",
+        ),
+        (
+            "[dev-dependencies]\nsample = '~1.0'\n",
+            "1.0.0",
+            upgrade("dev"),
+            "dev-dependencies",
+            "~1.1.0",
+        ),
+        (
+            "[build-dependencies]\nsample = '1.0'\n",
+            "1.0.0",
+            upgrade("build"),
+            "build-dependencies",
+            "1.1.0",
+        ),
+    ] {
+        let mut f = Setup {
+            a,
+            lock,
+            ..Setup::default()
+        }
+        .build();
+        let result = f.change(msg);
+        assert!(result["error"].is_null(), "{a}: {result}");
+        assert_eq!(result["unchanged"], false, "{a}");
+        let requirement = f.requirement("a/Cargo.toml", section, "sample");
+        assert_eq!(requirement, expected, "{a}");
+    }
+}
+
+/// Cargo refuses the old names of the sections, so no change writes to them.
+#[test]
+fn real_cargo_refuses_an_old_section_name_in_the_preview() {
+    let mut f = Setup {
+        a: "[dev-dependencies]\nsample = '1.0'\n",
+        ..Setup::default()
+    }
+    .build();
+    let text = disk(&f.host, "a/Cargo.toml")
+        .replace("2024", "2021")
+        .replace("dev-", "dev_");
+    f.host.add_file("a/Cargo.toml", &text);
+    let mut msg = member("upgrade", &["a"], "1.1.0");
+    msg["kind"] = json!("dev");
+    let refused = preview(&f.host, &mut f.panel, msg).unwrap_err();
+    assert!(refused.contains("dev_dependencies"), "{refused}");
 }

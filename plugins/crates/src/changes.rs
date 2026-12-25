@@ -17,7 +17,8 @@ pub struct Plan {
     before: Files,
     edits: Files,
     commands: Vec<Vec<String>>,
-    /// The manifests each `cargo add` or `cargo remove` may write, by its place in `commands`.
+    /// The manifests each `cargo add` or `cargo remove` may write, by its place in
+    /// `commands`. Neither the restore nor Undo covers one that is missing here.
     writes: BTreeMap<usize, Vec<String>>,
     /// The section kind and the requirement that a `cargo add` newly gives an
     /// entry, by its place in `commands`.
@@ -1662,7 +1663,8 @@ impl Plan {
         };
         found.contains(new) && (found.len() == 1 || !self.uses.iter().any(another))
     }
-    /// Makes sure that every entry that was promised the chosen version has it.
+    /// Makes sure that each manifest still has its new requirement, and that every
+    /// entry that was promised the chosen version has it.
     /// Cargo may have locked another one that the requirement admits: that one is
     /// moved once, when it is a version the review was about. Fails otherwise.
     /// Adds the lockfile to `cargos` when it runs a command.
@@ -1676,6 +1678,11 @@ impl Plan {
         let Some((change, new)) = self.change.as_ref().and_then(|c| Some((c, c.target()?))) else {
             return Ok(());
         };
+        // Cargo ended well, so another program wrote an older text after it.
+        let mut asked = self.asked.keys();
+        if let Some(path) = asked.find_map(|place| self.without_requirement(project, *place)) {
+            return Err(format!("{path} {CHANGED}"));
+        }
         let name = &self.name;
         let left = change.versions_left();
         let mut moved = BTreeSet::new();
@@ -1738,12 +1745,16 @@ impl Plan {
         if !self.requirements || !self.commands[place + 1..].iter().any(is_add) {
             return false;
         }
-        let path = self.writes.get(&place).and_then(|paths| paths.first());
-        path.zip(self.asked.get(&place))
-            .is_some_and(|(path, (kind, requirement))| {
-                disk_text(project, path)
-                    .is_ok_and(|text| requires(&text, kind, &self.name, requirement))
-            })
+        self.asked.contains_key(&place) && self.without_requirement(project, place).is_none()
+    }
+    /// The manifest that lacks the requirement the `cargo add` at `place` was asked
+    /// to write.
+    fn without_requirement(&self, project: &host::Project, place: usize) -> Option<&String> {
+        let (kind, requirement) = self.asked.get(&place)?;
+        self.writes.get(&place)?.iter().find(|path| {
+            !disk_text(project, path)
+                .is_ok_and(|text| requires(&text, kind, &self.name, requirement))
+        })
     }
     /// Whether the change can write this manifest, itself or with a command.
     fn may_write(&self, path: &String) -> bool {
