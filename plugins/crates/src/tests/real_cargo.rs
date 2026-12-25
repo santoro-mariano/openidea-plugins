@@ -292,8 +292,6 @@ impl Fixture {
     /// A mock with a Cargo of its own, which now writes the requirement of each
     /// `cargo add` as the member's only entry.
     pub fn with_fake_cargo(host: MockHost) -> Self {
-        let tmp = TempDir::new().unwrap();
-        let host = Rc::new(host);
         let write = |host: &MockHost, args: &[String]| {
             if args[0] == "add" && changes_files(args) {
                 let (name, requirement) = args[1].split_once('@').unwrap();
@@ -307,11 +305,19 @@ impl Fixture {
                 host.add_file(&format!("{}/Cargo.toml", args.last().unwrap()), &text);
             }
         };
+        let f = Self::with_folder(host, TempDir::new().unwrap(), vec![]);
+        f.after(write);
+        f
+    }
+    /// A mock whose Cargo works in this folder. These files are copied to it before
+    /// each run and back after it.
+    pub fn with_folder(host: MockHost, tmp: TempDir, paths: Vec<&'static str>) -> Self {
+        let host = Rc::new(host);
         let disk = Rc::new(Disk {
             host: host.clone(),
             dir: tmp.path().into(),
-            paths: vec![],
-            after: RefCell::new(Box::new(write)),
+            paths,
+            after: RefCell::new(Box::new(|_, _| {})),
         });
         DISK.set(Some(disk.clone()));
         Self {

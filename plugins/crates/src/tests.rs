@@ -530,24 +530,24 @@ fn real_cargo_metadata_preview_and_removal() {
     );
     h.add_file(LOCK, &fs::read_to_string(tmp.path().join(LOCK)).unwrap());
     h.on_process("cargo", run);
-    let mut p = Panel::default();
-    let data = call(&h, &mut p, json!({"op":"workspace"})).unwrap();
+    let path = tmp.path().join("a/Cargo.toml");
+    let mut f = Fixture::with_folder(h, tmp, vec![ROOT, "a/Cargo.toml", LOCK]);
+    let data = call(&f.host, &mut f.panel, json!({"op":"workspace"})).unwrap();
     assert_eq!(data["resolved"], true);
     assert_eq!(data["deps"][0]["shared"], true);
     assert_eq!(data["workspaceDeps"][0]["protected"]["sample"], "Self");
     let plan = preview(
-        &h,
-        &mut p,
+        &f.host,
+        &mut f.panel,
         json!({"action":"remove","members":["a"],"kind":"normal","name":"sample"}),
     )
     .unwrap();
-    let path = tmp.path().join("a/Cargo.toml");
     assert!(
         fs::read_to_string(&path)
             .unwrap()
             .contains("sample.workspace")
     );
-    let result = apply(&h, &mut p, &plan).unwrap();
+    let result = apply(&f.host, &mut f.panel, &plan).unwrap();
     assert!(result["error"].is_null(), "{result}");
     assert!(
         !fs::read_to_string(&path)
