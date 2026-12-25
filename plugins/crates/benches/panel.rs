@@ -607,6 +607,42 @@ fn update_two_pins(c: &mut Criterion) {
     });
 }
 
+/// The first of two `cargo add` fails and its entry still has the old requirement,
+/// so the change stops there. The mock cannot write the new one meanwhile, which
+/// would let the second run after the same check.
+fn failed_add_before_another(c: &mut Criterion) {
+    let project = pinned();
+    let message = json!({"op":"preview","action":"upgrade","name":"pinned","version":"1.1.0",
+        "members":["member00","member01"],"kind":"normal"});
+    c.bench_function("failed add before another", |bencher| {
+        bencher.iter_batched(
+            || {
+                let planned = planned(&project, &message);
+                planned.0.on_process("cargo", |_, _| {
+                    Ok(ProcessOutput {
+                        status: Some(101),
+                        stdout: String::new(),
+                        stderr: "the add failed".into(),
+                    })
+                });
+                planned
+            },
+            |(host, mut panel, plan)| {
+                let applied = apply(&host, &mut panel, &plan);
+                assert_eq!(applied["error"], "the add failed");
+                assert_eq!(applied["unchanged"], true);
+                let runs = host.process_runs();
+                let adds = runs.iter().filter(|run| {
+                    run.args[0] == "add" && !run.args.iter().any(|a| a == "--dry-run")
+                });
+                assert_eq!(adds.count(), 1);
+                (host, panel)
+            },
+            BatchSize::PerIteration,
+        );
+    });
+}
+
 /// The member has the crate from crates.io and from a repository, and a patch
 /// supplies the first one. Both packages fit, so their sources are compared.
 fn apply_beside_an_own_source(c: &mut Criterion) {
@@ -715,6 +751,7 @@ criterion_group!(
     apply_and_undo,
     apply_that_moves_the_members,
     update_two_pins,
+    failed_add_before_another,
     apply_beside_an_own_source,
     failed_apply,
     apply_that_cannot_reach_the_version
