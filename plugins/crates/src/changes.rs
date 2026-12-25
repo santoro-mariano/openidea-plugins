@@ -1581,12 +1581,14 @@ impl Plan {
         // also one of the check at the end, and a manifest once a command that
         // names it has.
         let mut cargos = BTreeSet::new();
+        let mut started = 0;
         let result: Outcome<Files> = (|| {
             for (path, content) in &self.edits {
                 replace(project, path, &self.before[path], content)?;
                 written.insert(path);
             }
             for (place, cmd) in self.commands.iter().enumerate() {
+                started = place + 1;
                 cargos.insert(LOCK);
                 cargos.extend(
                     self.writes
@@ -1609,7 +1611,7 @@ impl Plan {
             for (path, text) in &mut after {
                 if let Some(before) = self.before.get(path)
                     && text != before
-                    && !self.altered(path, text)
+                    && !self.altered(path, text, self.commands.len())
                 {
                     text.clone_from(before);
                 }
@@ -1619,7 +1621,7 @@ impl Plan {
         let (after, error) = match result {
             Ok(after) => (Ok(after), None),
             Err(mut reason) => {
-                for problem in self.restore(project, &written, &cargos, task) {
+                for problem in self.restore(project, &written, &cargos, started, task) {
                     reason.push('\n');
                     reason.push_str(&problem);
                 }
@@ -1865,17 +1867,18 @@ impl Plan {
         })
     }
     /// Whether the change altered this file, whose text is now `after` and differs.
-    /// Otherwise someone edited it meanwhile.
-    fn altered(&self, path: &str, after: &str) -> bool {
+    /// Otherwise someone edited it meanwhile. Only the first `started` commands count.
+    fn altered(&self, path: &str, after: &str, started: usize) -> bool {
         if path == LOCK || self.edits.contains_key(path) {
             return true;
         }
         if !self.writes.values().flatten().any(|named| named == path) {
             return false;
         }
-        let asked = self.asked.values().filter(|asked| asked.path == path);
+        let asked = self.asked.range(..started);
         let entries: Vec<_> = asked
-            .map(|Asked { slot, .. }| [slot.1.as_str(), slot.2.as_str()])
+            .filter(|(_, asked)| asked.path == path)
+            .map(|(_, Asked { slot, .. })| [slot.1.as_str(), slot.2.as_str()])
             .collect();
         altered_by_cargo(&self.before[path], after, &entries)
     }
@@ -1912,6 +1915,7 @@ impl Plan {
         project: &host::Project,
         written: &BTreeSet<&String>,
         cargos: &BTreeSet<&str>,
+        started: usize,
         task: &host::Task,
     ) -> Vec<String> {
         task.report(0, None, Some("Restoring files"));
@@ -1931,15 +1935,16 @@ impl Plan {
                 continue;
             }
             task.report(0, None, Some(&format!("Restoring {path}")));
-            // Cargo's writes are known only from the file. A manifest whose entry a
-            // command asked for goes back whole, and the root of a removal only when
-            // Cargo altered it. Any other file must still hold our own text, or it
-            // was edited by hand.
+            // Cargo's writes are known only from the file. A manifest goes back whole once a
+            // command that asked for an entry there has started. The root of a removal, which
+            // Cargo may only have cleaned up, goes back when Cargo altered it. Any other file
+            // must still hold our own text, or it was edited by hand.
             let restored = current.and_then(|current| {
                 let ours = self.edits.get(path).unwrap_or(before);
-                let asked = self.asked.values().any(|asked| asked.path == *path);
-                let cargos =
-                    cargos.contains(path.as_str()) && (asked || self.altered(path, &current));
+                let mut asked = self.asked.range(..started);
+                let asked = asked.any(|(_, asked)| asked.path == *path);
+                let cargos = cargos.contains(path.as_str())
+                    && (asked || self.altered(path, &current, started));
                 let expected = if cargos { &current } else { ours };
                 replace(project, path, expected, before)
             });
@@ -2309,7 +2314,7 @@ mod tests {
         };
         let project = h.invocation().project().unwrap();
         let task = host::begin_task("Apply", false);
-        let problems = plan.restore(&project, &BTreeSet::new(), &BTreeSet::new(), &task);
+        let problems = plan.restore(&project, &BTreeSet::new(), &BTreeSet::new(), 0, &task);
         assert_eq!(
             problems,
             ["Could not restore Cargo.lock. It changed during apply."]
@@ -2351,7 +2356,7 @@ mod tests {
             "Cargo locked no sample version compatible with 1.1.0."
         );
         assert!(cargos.is_empty());
-        let problems = plan.restore(&project, &BTreeSet::new(), &cargos, &task);
+        let problems = plan.restore(&project, &BTreeSet::new(), &cargos, 0, &task);
         assert_eq!(
             problems,
             ["Could not restore Cargo.lock. It changed during apply."]

@@ -4757,7 +4757,7 @@ fn real_cargo_undo_keeps_an_edit_beside_each_change() {
     }
 }
 
-/// A failed removal puts the root back only when Cargo altered it.
+/// A failed removal puts a root that is no member back only when Cargo altered it.
 #[test]
 fn real_cargo_a_failed_removal_leaves_an_edit_of_the_root() {
     const INHERITS: &str = "sample.workspace = true\n";
@@ -4797,4 +4797,124 @@ fn real_cargo_a_failed_removal_leaves_an_edit_of_the_root() {
         assert_eq!(f.files(), expected, "{case}");
         assert_eq!(result["unchanged"], !stays, "{case}");
     }
+}
+
+/// A root that is a member goes back whole once its own command has started, and
+/// before that only when Cargo altered it.
+#[test]
+fn real_cargo_a_failed_removal_from_a_root_that_is_a_member() {
+    const ONE: &str = "sample = '1.0'\n";
+    const INHERITS: &str = "sample.workspace = true\n";
+    const PACKAGE: &str = "[package]\nname = 'root'\nversion = '0.1.0'\nedition = '2024'\n[lib]\npath = 'a/src/lib.rs'\n[dependencies]\n";
+    let comment = |now: &str, _: &str| format!("# by hand\n{now}");
+    let entry = |now: &str, _: &str| {
+        let new = "sample = { workspace = true, features = ['extra'] }\n";
+        now.replace(INHERITS, new)
+    };
+    let old_text = |_: &str, old: &str| format!("# by hand\n{old}");
+    let both = "sample = '1.0'\nearly = '1.0'\n";
+    let mut wrong = vec![];
+    for (case, declared, members, fails, path, edit, stays) in [
+        (
+            "not started",
+            ONE,
+            &["a", "root"][..],
+            "a",
+            ROOT,
+            comment as fn(&str, &str) -> String,
+            true,
+        ),
+        (
+            "not started, its entry",
+            ONE,
+            &["a", "root"],
+            "a",
+            ROOT,
+            entry,
+            true,
+        ),
+        (
+            "not started, altered",
+            both,
+            &["a", "root"],
+            "a",
+            ROOT,
+            comment,
+            false,
+        ),
+        (
+            "another member",
+            ONE,
+            &["a", "b"],
+            "a",
+            "b/Cargo.toml",
+            comment,
+            true,
+        ),
+        (
+            "fails itself",
+            ONE,
+            &["a", "root"],
+            "root",
+            ROOT,
+            comment,
+            false,
+        ),
+        ("fails alone", ONE, &["root"], "root", ROOT, comment, false),
+        (
+            "old text saved",
+            ONE,
+            &["root"],
+            "root",
+            ROOT,
+            old_text,
+            false,
+        ),
+        (
+            "done before",
+            ONE,
+            &["root", "a"],
+            "a",
+            ROOT,
+            comment,
+            false,
+        ),
+    ] {
+        let mut f = Setup {
+            shared: format!("{declared}{PACKAGE}{INHERITS}").leak(),
+            a: INHERITS,
+            b: INHERITS,
+            ..Setup::default()
+        }
+        .build();
+        let mut expected = f.files();
+        let place = f.disk.paths.iter().position(|p| *p == path).unwrap();
+        let old = expected[place].clone();
+        let saved = Rc::new(RefCell::new(String::new()));
+        let edited = saved.clone();
+        f.fail_late("remove", fails);
+        f.after(move |host, args| {
+            let ran = args[0] == "remove" && args.last().is_some_and(|a| a == fails);
+            if ran && changes_files(args) {
+                let now = disk(host, path);
+                let text = edit(&now, &old);
+                assert_ne!(text, now, "{case}");
+                host.add_file(path, &text);
+                *edited.borrow_mut() = text;
+            }
+        });
+        let result = f.change(member("remove", members, ""));
+        assert!(!saved.borrow().is_empty(), "{case}: nobody edited");
+        let mut reason = "failed late".to_owned();
+        if stays {
+            expected[place].clone_from(&saved.borrow());
+            reason.push_str(&format!(
+                "\nCould not restore {path}. It changed during apply."
+            ));
+        }
+        if error(&result) != reason || f.files() != expected || result["unchanged"] == stays {
+            wrong.push(format!("{case}: {result}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
