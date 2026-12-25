@@ -4756,3 +4756,45 @@ fn real_cargo_undo_keeps_an_edit_beside_each_change() {
         assert_eq!(f.files(), expected, "{case}, {edited}");
     }
 }
+
+/// A failed removal puts the root back only when Cargo altered it.
+#[test]
+fn real_cargo_a_failed_removal_leaves_an_edit_of_the_root() {
+    const INHERITS: &str = "sample.workspace = true\n";
+    for (case, b, crlf, edit, stays) in [
+        ("still inherited", INHERITS, false, "# by hand\n", true),
+        ("the last use", "", false, "# by hand\n", false),
+        ("line endings", INHERITS, true, "", false),
+        ("not readable", INHERITS, false, "[by hand\n", true),
+    ] {
+        let mut f = Setup {
+            shared: "sample = '1.0'\n",
+            a: INHERITS,
+            b,
+            ..Setup::default()
+        }
+        .build();
+        if crlf {
+            let text = disk(&f.host, ROOT).replace('\n', "\r\n");
+            f.host.add_file(ROOT, &text);
+        }
+        let mut expected = f.files();
+        f.fail_late("remove", "a");
+        f.after(move |host, args| {
+            if args[0] == "remove" && changes_files(args) {
+                let text = disk(host, ROOT);
+                assert!(!text.contains('\r'), "{case}: Cargo wrote the root");
+                host.add_file(ROOT, &format!("{edit}{text}"));
+            }
+        });
+        let result = f.change(member("remove", &["a"], ""));
+        let mut reason = "failed late".to_owned();
+        if stays {
+            expected[0].insert_str(0, edit);
+            reason.push_str("\nCould not restore Cargo.toml. It changed during apply.");
+        }
+        assert_eq!(error(&result), reason, "{case}");
+        assert_eq!(f.files(), expected, "{case}");
+        assert_eq!(result["unchanged"], !stays, "{case}");
+    }
+}

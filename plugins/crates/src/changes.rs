@@ -1931,15 +1931,16 @@ impl Plan {
                 continue;
             }
             task.report(0, None, Some(&format!("Restoring {path}")));
-            // Cargo's writes are known only from the file. Any other file must
-            // still hold our own text, or it was edited by hand.
+            // Cargo's writes are known only from the file. A manifest whose entry a
+            // command asked for goes back whole, and the root of a removal only when
+            // Cargo altered it. Any other file must still hold our own text, or it
+            // was edited by hand.
             let restored = current.and_then(|current| {
                 let ours = self.edits.get(path).unwrap_or(before);
-                let expected = if cargos.contains(path.as_str()) {
-                    &current
-                } else {
-                    ours
-                };
+                let asked = self.asked.values().any(|asked| asked.path == *path);
+                let cargos =
+                    cargos.contains(path.as_str()) && (asked || self.altered(path, &current));
+                let expected = if cargos { &current } else { ours };
                 replace(project, path, expected, before)
             });
             if let Err(e) = restored {
