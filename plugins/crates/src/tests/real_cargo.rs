@@ -4212,6 +4212,15 @@ fn real_cargo_a_save_over_any_part_of_a_change_fails() {
             ROOT,
             "update",
         ),
+        (
+            "a pin that is updated too",
+            "",
+            PIN,
+            PIN,
+            member("upgrade", &["a"], "1.1.0"),
+            "b/Cargo.toml",
+            "add",
+        ),
         ("removal", "", ONE, ONE, remove(), "a/Cargo.toml", "remove"),
         (
             "inherited removal",
